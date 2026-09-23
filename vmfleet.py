@@ -3757,7 +3757,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("iso", aliases=[".iso"], help="create a fresh VM that boots an installer ISO")
     s.add_argument("profile", help="profile to reuse for image/xml dirs, memory/vcpus, network, and hardware template")
-    s.add_argument("--iso", required=True, help="path to installer ISO; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
+    s.add_argument("--iso", required=True, help="path to installer ISO; /isos and ./isos map to ~/isos; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
     s.add_argument("--base", help="base id whose stored template XML should be reused; default is current_base")
     s.add_argument("--template-xml", help="override the profile template XML for this installer VM")
     s.add_argument("--name", help="explicit VM/domain name; default is based on the ISO filename")

@@ -40,6 +40,7 @@ BUNDLED_EXAMPLES_DIR = Path(__file__).resolve().parent / "examples"
 DEBIAN_CD_BASE = "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"
 DEBIAN_13_ISO_NAME = "debian-13.iso"
 DEBIAN_13_NETINST_RE = re.compile(r"^debian-13\.\d+(?:\.\d+)?-amd64-netinst\.iso$")
+DEFAULT_ISO_DIR = Path.home() / "isos"
 VERSION = "0.9.1-lab-iso"
 
 
@@ -218,11 +219,26 @@ def debian_13_netinst_url() -> str:
     return DEBIAN_CD_BASE + names[-1]
 
 
+def resolve_iso_path(path: str | Path) -> Path:
+    """Resolve an ISO path, mapping /isos and ./isos to ~/isos."""
+    raw = Path(path).expanduser()
+    parts = raw.parts
+    if parts[:2] == ("/", "isos"):
+        mapped = DEFAULT_ISO_DIR.joinpath(*parts[2:])
+        print(f"note: using {mapped} instead of {raw}")
+        return mapped
+    if parts[:1] == ("isos",):
+        return DEFAULT_ISO_DIR.joinpath(*parts[1:])
+    if parts[:2] == (".", "isos"):
+        return DEFAULT_ISO_DIR.joinpath(*parts[2:])
+    if not raw.is_absolute():
+        return Path.cwd() / raw
+    return raw
+
+
 def ensure_iso(path: str | Path, *, dry_run: bool = False) -> str:
     """Return an existing ISO path, or wget Debian 13 if the name is debian-13.iso."""
-    p = Path(path).expanduser()
-    if not p.is_absolute():
-        p = Path.cwd() / p
+    p = resolve_iso_path(path)
     if p.exists():
         if not p.is_file():
             die(f"ISO image is not a regular file: {p}")
@@ -3764,8 +3780,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("profile", help="new profile name to create")
     s.add_argument("--template-profile", required=True, help="profile to borrow hardware defaults/template from; missing bundled examples (lab) are installed automatically")
     s.add_argument("--template-base", help="base id in the template profile; default is that profile's current_base")
-    s.add_argument("--iso", required=True, help="path to installer ISO; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
-    s.add_argument("--template-xml", help="override the template profile's stored template XML")
+    s.add_argument("--iso", required=True, help="path to installer ISO; /isos and ./isos map to ~/isos; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
     s.add_argument("--base-id", help="suggested base id to use later with finalize-init; default is the installer disk stem")
     s.add_argument("--name-prefix", help="name prefix for the new profile; default is the new profile name")
     s.add_argument("--name", help="explicit installer VM/domain name; default is based on the ISO filename")

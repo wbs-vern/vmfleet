@@ -43,7 +43,7 @@ On the libvirt host:
 
 - Python 3
 - `virsh`, `qemu-img`
-- `wget` to fetch `./isos/debian-13.iso` when that path is missing
+- `wget` to fetch `~/isos/debian-13.iso` when that path is missing
 - `libguestfs-tools` (`virt-customize`, guestfish) for guest-customize and clone provisioning
 
 ```bash
@@ -115,7 +115,7 @@ Then `set-current` if you need to point `current_base` at some other generation.
 ```bash
 ./vmfleet.py iso-init sid \
   --template-profile lab \
-  --iso ./isos/debian-13.iso \
+  --iso ~/isos/debian-13.iso \
   --define --start
 
 # install the OS in the VM, shut it down, then:
@@ -123,7 +123,8 @@ Then `set-current` if you need to point `current_base` at some other generation.
 ```
 
 - `--template-profile lab` uses `examples/lab.json` + `examples/lab-template.xml` if `~/.config/vmfleet/profiles/lab.json` does not exist yet.
-- If `./isos/debian-13.iso` is missing, vmfleet `wget`s the current Debian 13 amd64 netinst from cdimage.debian.org into that path.
+- `/isos` and `./isos` are treated as `~/isos` so the download never tries to write `/isos`.
+- If `~/isos/debian-13.iso` is missing, vmfleet `wget`s the current Debian 13 amd64 netinst from cdimage.debian.org into that path.
 
 `iso` (without `iso-init`) boots an installer using an *existing* profile's hardware template and does not create a new family.
 

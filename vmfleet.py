@@ -36,7 +36,11 @@ STATE_DIR = Path(os.environ.get("VMFLEET_STATE_DIR", "~/.local/state/vmfleet")).
 PROFILES_DIR = CONFIG_DIR / "profiles"
 TEMPLATES_DIR = CONFIG_DIR / "templates"
 STATE_FILE = STATE_DIR / "state.json"
-VERSION = "0.9.0-serial-console"
+BUNDLED_EXAMPLES_DIR = Path(__file__).resolve().parent / "examples"
+DEBIAN_CD_BASE = "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"
+DEBIAN_13_ISO_NAME = "debian-13.iso"
+DEBIAN_13_NETINST_RE = re.compile(r"^debian-13\.\d+(?:\.\d+)?-amd64-netinst\.iso$")
+VERSION = "0.9.1-lab-iso"
 
 
 def now_iso() -> str:
@@ -137,6 +141,110 @@ def require_existing_file(path: str | Path, label: str) -> str:
         die(f"{label} does not exist: {p}")
     if not p.is_file():
         die(f"{label} is not a regular file: {p}")
+    return str(p.resolve())
+
+
+def bundled_profile_files(profile: str) -> tuple[Path, Path] | None:
+    example_json = BUNDLED_EXAMPLES_DIR / f"{profile}.json"
+    example_xml = BUNDLED_EXAMPLES_DIR / f"{profile}-template.xml"
+    if example_json.is_file() and example_xml.is_file():
+        return example_json, example_xml
+    return None
+
+
+def install_bundled_profile(profile: str) -> dict[str, Any]:
+    """Install examples/<profile>.json plus its hardware XML into the config dir."""
+    files = bundled_profile_files(profile)
+    if not files:
+        die(f"profile not found: {profile} ({profile_file(profile)})")
+    example_json, example_xml = files
+    ensure_dirs()
+    data = load_json(example_json, {})
+    if not isinstance(data, dict) or not data:
+        die(f"bundled profile is empty or invalid: {example_json}")
+    data["profile"] = profile
+    data["created_at"] = now_iso()
+    bases = data.setdefault("bases", {})
+    current = data.get("current_base")
+    if not current or current not in bases:
+        die(f"bundled profile {profile!r} has no usable current_base")
+    stored = store_template_xml(
+        profile=profile,
+        base_id=str(current),
+        template_xml=example_xml,
+    )
+    bases[current]["template_xml"] = stored
+    bases[current]["source_template_xml"] = str(example_xml.resolve())
+    save_profile(profile, data)
+    print(f"installed bundled profile {profile!r}: {profile_file(profile)}")
+    print(f"hardware template: {stored}")
+    return data
+
+
+def load_template_profile(profile: str) -> dict[str, Any]:
+    """Load a profile used as an iso-init hardware donor.
+
+    If the profile is missing but a bundled example exists (currently `lab`),
+    install that example into ~/.config/vmfleet and use it.
+    """
+    path = profile_file(profile)
+    if path.exists():
+        return load_json(path, {})
+    if bundled_profile_files(profile):
+        print(f"profile not found: {profile} ({path})")
+        return install_bundled_profile(profile)
+    die(f"profile not found: {profile} ({path})")
+
+
+def debian_13_netinst_url() -> str:
+    """Resolve the current Debian 13 amd64 netinst ISO from cdimage.debian.org."""
+    require_tool("wget")
+    sums_url = DEBIAN_CD_BASE + "SHA256SUMS"
+    try:
+        text = subprocess.check_output(["wget", "-qO-", sums_url], text=True, timeout=60)
+    except Exception as e:
+        die(f"could not fetch Debian ISO index {sums_url}: {e}")
+    names: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = Path(parts[-1]).name
+        if DEBIAN_13_NETINST_RE.match(name):
+            names.append(name)
+    if not names:
+        die(f"no debian-13 amd64 netinst ISO listed at {sums_url}")
+    names.sort()
+    return DEBIAN_CD_BASE + names[-1]
+
+
+def ensure_iso(path: str | Path, *, dry_run: bool = False) -> str:
+    """Return an existing ISO path, or wget Debian 13 if the name is debian-13.iso."""
+    p = Path(path).expanduser()
+    if not p.is_absolute():
+        p = Path.cwd() / p
+    if p.exists():
+        if not p.is_file():
+            die(f"ISO image is not a regular file: {p}")
+        return str(p.resolve())
+    if p.name != DEBIAN_13_ISO_NAME:
+        die(f"ISO image does not exist: {p}")
+    url = debian_13_netinst_url()
+    print(f"ISO not found: {p}")
+    print(f"downloading current Debian 13 amd64 netinst to {p}")
+    print(f"  {url}")
+    if dry_run:
+        print(f"$ mkdir -p {shell_quote(str(p.parent))}")
+        print(f"$ wget --continue -O {shell_quote(str(p) + '.part')} {shell_quote(url)}")
+        print(f"$ mv {shell_quote(str(p) + '.part')} {shell_quote(str(p))}")
+        return str(p)
+    require_tool("wget")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    partial = Path(str(p) + ".part")
+    run(["wget", "--continue", "-O", str(partial), url], sudo=False, dry_run=False)
+    if not partial.is_file() or partial.stat().st_size == 0:
+        die(f"downloaded ISO is missing or empty: {partial}")
+    partial.replace(p)
     return str(p.resolve())
 
 
@@ -1537,10 +1645,10 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
     if pf.exists() and not args.force:
         die(f"profile already exists: {pf} (use --force to overwrite)")
 
-    template_data = load_profile(args.template_profile)
+    template_data = load_template_profile(args.template_profile)
     state = load_state()
 
-    iso_path = require_existing_file(args.iso, "ISO image")
+    iso_path = ensure_iso(args.iso, dry_run=args.dry_run)
     template_bid, template_base = current_base(template_data, args.template_base)
     template_xml = args.template_xml or template_base.get("template_xml")
     if not template_xml or not Path(template_xml).exists():
@@ -1810,7 +1918,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
     data = load_profile(args.profile)
     state = load_state()
 
-    iso_path = require_existing_file(args.iso, "ISO image")
+    iso_path = ensure_iso(args.iso, dry_run=args.dry_run)
     bid, base = current_base(data, args.base)
     template_xml = args.template_xml or base.get("template_xml")
     if not template_xml or not Path(template_xml).exists():
@@ -3459,6 +3567,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         template = base.get("template_xml")
         print(f"base: {bid}")
         for label, path in (("image", image), ("template", template)):
+            if label == "image" and not path and base.get("kind") == "hardware-template":
+                print(f"  {label:<8} {'n/a':<8} hardware-template (no disk)")
+                continue
             exists = bool(path and Path(path).exists())
             print(f"  {label:<8} {'OK' if exists else 'MISSING':<8} {path}")
             ok = ok and exists
@@ -3630,7 +3741,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("iso", aliases=[".iso"], help="create a fresh VM that boots an installer ISO")
     s.add_argument("profile", help="profile to reuse for image/xml dirs, memory/vcpus, network, and hardware template")
-    s.add_argument("--iso", required=True, help="path to installer ISO")
+    s.add_argument("--iso", required=True, help="path to installer ISO; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
     s.add_argument("--base", help="base id whose stored template XML should be reused; default is current_base")
     s.add_argument("--template-xml", help="override the profile template XML for this installer VM")
     s.add_argument("--name", help="explicit VM/domain name; default is based on the ISO filename")
@@ -3651,9 +3762,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("iso-init", help="create a new bootstrap profile and launch an installer ISO for it")
     s.add_argument("profile", help="new profile name to create")
-    s.add_argument("--template-profile", required=True, help="existing profile to borrow hardware defaults/template from")
+    s.add_argument("--template-profile", required=True, help="profile to borrow hardware defaults/template from; missing bundled examples (lab) are installed automatically")
     s.add_argument("--template-base", help="base id in the template profile; default is that profile's current_base")
-    s.add_argument("--iso", required=True, help="path to installer ISO")
+    s.add_argument("--iso", required=True, help="path to installer ISO; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
     s.add_argument("--template-xml", help="override the template profile's stored template XML")
     s.add_argument("--base-id", help="suggested base id to use later with finalize-init; default is the installer disk stem")
     s.add_argument("--name-prefix", help="name prefix for the new profile; default is the new profile name")

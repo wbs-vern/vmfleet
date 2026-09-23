@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.0** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.1** (`vmfleet.py`). Python 3, standard library only.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -43,6 +43,7 @@ On the libvirt host:
 
 - Python 3
 - `virsh`, `qemu-img`
+- `wget` to fetch `./isos/debian-13.iso` when that path is missing
 - `libguestfs-tools` (`virt-customize`, guestfish) for guest-customize and clone provisioning
 
 ```bash
@@ -51,6 +52,8 @@ sudo apt install -y libguestfs-tools
 ```
 
 ## Typical flow
+
+If you do not already have a base image, start with **New family from an installer ISO**. The bundled `lab` profile is a q35/UEFI hardware skeleton (no disk); `iso-init` installs it into `~/.config/vmfleet` when it is missing.
 
 ### 1. Register an existing image as a profile
 
@@ -112,12 +115,15 @@ Then `set-current` if you need to point `current_base` at some other generation.
 ```bash
 ./vmfleet.py iso-init sid \
   --template-profile lab \
-  --iso /isos/debian-13.iso \
+  --iso ./isos/debian-13.iso \
   --define --start
 
 # install the OS in the VM, shut it down, then:
-./vmfleet.py finalize-init sid --name <installer-domain>
+./vmfleet.py finalize-init sid --vm <installer-domain>
 ```
+
+- `--template-profile lab` uses `examples/lab.json` + `examples/lab-template.xml` if `~/.config/vmfleet/profiles/lab.json` does not exist yet.
+- If `./isos/debian-13.iso` is missing, vmfleet `wget`s the current Debian 13 amd64 netinst from cdimage.debian.org into that path.
 
 `iso` (without `iso-init`) boots an installer using an *existing* profile's hardware template and does not create a new family.
 

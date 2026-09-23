@@ -1666,7 +1666,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
     iso_path = ensure_iso(args.iso, dry_run=args.dry_run)
     template_bid, template_base = current_base(template_data, args.template_base)
-    template_xml = args.template_xml or template_base.get("template_xml")
+    template_xml = getattr(args, "template_xml", None) or template_base.get("template_xml")
     if not template_xml or not Path(template_xml).exists():
         die(
             "template XML is missing; iso-init needs a hardware template from the template profile\n"
@@ -3781,6 +3781,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--template-profile", required=True, help="profile to borrow hardware defaults/template from; missing bundled examples (lab) are installed automatically")
     s.add_argument("--template-base", help="base id in the template profile; default is that profile's current_base")
     s.add_argument("--iso", required=True, help="path to installer ISO; /isos and ./isos map to ~/isos; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
+    s.add_argument("--template-xml", help="override the template profile's stored template XML")
     s.add_argument("--base-id", help="suggested base id to use later with finalize-init; default is the installer disk stem")
     s.add_argument("--name-prefix", help="name prefix for the new profile; default is the new profile name")
     s.add_argument("--name", help="explicit installer VM/domain name; default is based on the ISO filename")

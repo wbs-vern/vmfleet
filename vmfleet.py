@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.4-iso-init-defaults"
+VERSION = "0.9.5-force-domain"
 
 
 def now_iso() -> str:
@@ -1605,6 +1605,15 @@ def next_installer_index(state: dict[str, Any], profile: str) -> int:
     return n
 
 
+def last_iso_installer_name(state: dict[str, Any], profile: str) -> str | None:
+    names = [
+        str(c.get("name"))
+        for c in state.get("clones", [])
+        if c.get("profile") == profile and c.get("kind") == "iso-installer" and c.get("name")
+    ]
+    return names[-1] if names else None
+
+
 def remove_children(parent: ET.Element, tag: str) -> None:
     for child in list(parent.findall(tag)):
         parent.remove(child)
@@ -1811,14 +1820,24 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
     if args.name:
         vm_name = args.name
     else:
-        iso_piece = sanitize_domain_piece(Path(iso_path).stem)
-        idx = next_installer_index(state, args.profile)
-        prefix = sanitize_domain_piece(args.profile, max_len=24)
-        vm_name = f"{prefix}-{iso_piece}-{idx:02d}"
+        leftover = last_iso_installer_name(state, args.profile) if args.force else None
+        if leftover:
+            vm_name = leftover
+            print(f"note: --force reusing installer VM {vm_name}")
+        else:
+            iso_piece = sanitize_domain_piece(Path(iso_path).stem)
+            idx = next_installer_index(state, args.profile)
+            prefix = sanitize_domain_piece(args.profile, max_len=24)
+            if iso_piece == prefix:
+                vm_name = f"{prefix}-{idx:02d}"
+            else:
+                vm_name = f"{prefix}-{iso_piece}-{idx:02d}"
 
     disk_image = Path(args.disk_image).expanduser().resolve() if args.disk_image else image_dir / f"{vm_name}.qcow2"
     xml_path = xml_dir / f"{vm_name}.xml"
 
+    if shutil.which("virsh"):
+        ensure_domain_absent(vm_name, sudo=args.sudo, dry_run=args.dry_run, force=args.force)
     if disk_image.exists() and not args.force:
         die(f"disk image already exists: {disk_image} (use --force to overwrite)")
     if xml_path.exists() and not args.force:
@@ -2092,6 +2111,8 @@ def cmd_iso(args: argparse.Namespace) -> None:
     disk_image = Path(args.disk_image).expanduser().resolve() if args.disk_image else image_dir / f"{vm_name}.qcow2"
     xml_path = xml_dir / f"{vm_name}.xml"
 
+    if shutil.which("virsh"):
+        ensure_domain_absent(vm_name, sudo=args.sudo, dry_run=args.dry_run, force=args.force)
     if disk_image.exists() and not args.force:
         die(f"disk image already exists: {disk_image} (use --force to overwrite)")
     if xml_path.exists() and not args.force:
@@ -2818,17 +2839,33 @@ def undefine_domain(vm_name: str, *, sudo: bool, dry_run: bool) -> None:
         ["virsh", "undefine", vm_name, "--nvram"],
         ["virsh", "undefine", vm_name],
     ]
-    last_error: subprocess.CalledProcessError | None = None
+    last_error: Exception | None = None
     for i, cmd in enumerate(attempts):
         try:
             run(cmd, sudo=sudo, dry_run=dry_run)
             return
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, CommandFailed) as e:
             last_error = e
             if i < len(attempts) - 1:
                 print("note: virsh undefine attempt failed; trying a simpler form", file=sys.stderr)
     if last_error is not None:
         raise last_error
+
+
+def ensure_domain_absent(vm_name: str, *, sudo: bool, dry_run: bool, force: bool) -> None:
+    """Refuse or replace a libvirt domain that would collide with iso-init/iso."""
+    defined, state = virsh_domain_info(vm_name, sudo=sudo)
+    if not defined:
+        return
+    if not force:
+        die(
+            f"libvirt domain already exists: {vm_name} (state: {state or 'unknown'})\n"
+            "Use --force to destroy/undefine it and recreate, or pass --name for a new domain."
+        )
+    print(f"note: --force replacing existing domain {vm_name} ({state or 'unknown'})")
+    if state.lower() in {"running", "paused", "in shutdown", "pmsuspended", "blocked"}:
+        run(["virsh", "destroy", vm_name], sudo=sudo, dry_run=dry_run)
+    undefine_domain(vm_name, sudo=sudo, dry_run=dry_run)
 
 
 EFI_FALLBACK_PATH = "/boot/efi/EFI/BOOT/BOOTX64.EFI"

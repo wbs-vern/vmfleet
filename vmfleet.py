@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.5-force-domain"
+VERSION = "0.9.6-net-start"
 
 
 def now_iso() -> str:
@@ -147,6 +147,41 @@ def virsh_domain_info(name: str, *, sudo: bool = False) -> tuple[bool, str]:
         return True, out
     except Exception:
         return False, ""
+
+
+def libvirt_network_info(name: str, *, sudo: bool = False) -> dict[str, str]:
+    full = sudo_prefix(sudo) + ["virsh", "net-info", name]
+    try:
+        out = subprocess.check_output(full, text=True, stderr=subprocess.STDOUT)
+    except Exception:
+        return {}
+    info: dict[str, str] = {}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        info[key.strip().lower()] = value.strip()
+    return info
+
+
+def ensure_libvirt_network(name: str | None, *, sudo: bool, dry_run: bool) -> None:
+    """Start (and autostart) a libvirt network so installer VMs can boot."""
+    if not name:
+        return
+    info = libvirt_network_info(name, sudo=sudo)
+    if not info:
+        die(
+            f"libvirt network {name!r} does not exist (virsh net-info failed).\n"
+            "Create it, start it, or pass --network with an active network."
+        )
+    active = info.get("active", "").lower() in {"yes", "true"}
+    autostart = info.get("autostart", "").lower() in {"yes", "true"}
+    if not active:
+        print(f"note: starting libvirt network {name!r}")
+        run(["virsh", "net-start", name], sudo=sudo, dry_run=dry_run)
+    if not autostart:
+        print(f"note: enabling autostart for libvirt network {name!r}")
+        run(["virsh", "net-autostart", name], sudo=sudo, dry_run=dry_run)
 
 
 def abspath(path: str | Path) -> str:
@@ -1890,6 +1925,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
     created_disk = False
     installed_xml = False
+    defined_ok = False
     try:
         run(["qemu-img", "create", "-f", "qcow2", str(disk_image), args.disk_size], sudo=args.sudo, dry_run=args.dry_run)
         created_disk = True
@@ -1920,6 +1956,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
         if args.define:
             run(["virsh", "define", str(xml_path)], sudo=args.sudo, dry_run=args.dry_run)
+            defined_ok = True
             if not args.dry_run:
                 rec["defined"] = True
                 rec["updated_at"] = now_iso()
@@ -1930,6 +1967,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
         if args.start:
             if not args.define:
                 print("note: --start usually expects --define first")
+            ensure_libvirt_network(profile_data.get("network"), sudo=args.sudo, dry_run=args.dry_run)
             run(["virsh", "start", vm_name], sudo=args.sudo, dry_run=args.dry_run)
             if not args.dry_run:
                 rec["started"] = True
@@ -1938,7 +1976,9 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
                 upsert_clone_record(state, rec)
                 save_state(state)
     except Exception as e:
-        if not args.keep:
+        if defined_ok:
+            print("later step failed after virsh define; leaving installer disk/domain in place")
+        elif not args.keep:
             print("iso-init failed; removing partial files and bootstrap profile because --keep was not used")
             if installed_xml:
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
@@ -2138,6 +2178,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
 
     created_disk = False
     installed_xml = False
+    defined_ok = False
     try:
         run(
             ["qemu-img", "create", "-f", "qcow2", str(disk_image), args.disk_size],
@@ -2171,6 +2212,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
 
         if args.define:
             run(["virsh", "define", str(xml_path)], sudo=args.sudo, dry_run=args.dry_run)
+            defined_ok = True
             if not args.dry_run:
                 rec["defined"] = True
                 rec["updated_at"] = now_iso()
@@ -2181,6 +2223,11 @@ def cmd_iso(args: argparse.Namespace) -> None:
         if args.start:
             if not args.define:
                 print("note: --start usually expects --define first")
+            ensure_libvirt_network(
+                args.network if args.network is not None else data.get("network"),
+                sudo=args.sudo,
+                dry_run=args.dry_run,
+            )
             run(["virsh", "start", vm_name], sudo=args.sudo, dry_run=args.dry_run)
             if not args.dry_run:
                 rec["started"] = True
@@ -2189,7 +2236,9 @@ def cmd_iso(args: argparse.Namespace) -> None:
                 upsert_clone_record(state, rec)
                 save_state(state)
     except Exception as e:
-        if not args.keep:
+        if defined_ok:
+            print("later step failed after virsh define; leaving installer disk/domain in place")
+        elif not args.keep:
             print("ISO VM setup failed; removing partial files because --keep was not used")
             if installed_xml:
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
@@ -2627,6 +2676,11 @@ def cmd_clone(args: argparse.Namespace) -> None:
     if args.start:
         if not args.define:
             print("note: --start usually expects --define first")
+        ensure_libvirt_network(
+            args.network if args.network is not None else data.get("network"),
+            sudo=args.sudo,
+            dry_run=args.dry_run,
+        )
         run(["virsh", "start", vm_name], sudo=args.sudo, dry_run=args.dry_run)
         if not args.dry_run:
             rec["started"] = True

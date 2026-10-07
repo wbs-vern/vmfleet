@@ -51,7 +51,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.2-ubuntu-iso"
+VERSION = "0.9.3-auto-sudo"
 
 
 def now_iso() -> str:
@@ -407,11 +407,21 @@ def sudo_prefix(use_sudo: bool) -> list[str]:
     return []
 
 
+class CommandFailed(RuntimeError):
+    pass
+
+
 def run(cmd: list[str], *, sudo: bool = False, dry_run: bool = False) -> None:
     full = sudo_prefix(sudo) + cmd
     print("$ " + " ".join(shell_quote(x) for x in full))
     if not dry_run:
-        subprocess.run(full, check=True)
+        try:
+            subprocess.run(full, check=True)
+        except subprocess.CalledProcessError as e:
+            raise CommandFailed(
+                f"command failed ({e.returncode}): "
+                + " ".join(shell_quote(x) for x in full)
+            ) from e
 
 
 def capture(cmd: list[str], *, sudo: bool = False) -> str:
@@ -422,11 +432,22 @@ def can_write_dir(path: str | Path) -> bool:
     """Return True when the current user can create files in this directory."""
     try:
         p = Path(path)
-        if not p.exists():
+        while not p.exists() and p != p.parent:
             p = p.parent
-        return os.access(p, os.W_OK | os.X_OK)
+        return bool(p.exists() and os.access(p, os.W_OK | os.X_OK))
     except Exception:
         return False
+
+
+def effective_sudo(requested: bool, *paths: str | Path) -> bool:
+    """Use sudo when asked, or when a target image/xml directory is not writable."""
+    if requested:
+        return True
+    for path in paths:
+        if path and not can_write_dir(path):
+            print(f"note: using sudo; not writable: {path}")
+            return True
+    return False
 
 
 def ensure_dir_for_output(path: Path, *, sudo: bool, dry_run: bool) -> None:
@@ -1775,6 +1796,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
     image_dir = Path(abspath(args.image_dir or template_data["image_dir"]))
     xml_dir = Path(abspath(args.xml_dir or template_data["xml_dir"]))
+    args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
 
@@ -1888,7 +1910,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
                 rec["status"] = "started"
                 upsert_clone_record(state, rec)
                 save_state(state)
-    except Exception:
+    except Exception as e:
         if not args.keep:
             print("iso-init failed; removing partial files and bootstrap profile because --keep was not used")
             if installed_xml:
@@ -1900,7 +1922,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
                     profile_file(args.profile).unlink()
                 except FileNotFoundError:
                     pass
-        raise
+        die(str(e))
 
     suggested_base_id = args.base_id or Path(disk_image).stem
     print()
@@ -2045,6 +2067,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
 
     image_dir = Path(args.image_dir or data["image_dir"])
     xml_dir = Path(args.xml_dir or data["xml_dir"])
+    args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
 
@@ -2136,14 +2159,14 @@ def cmd_iso(args: argparse.Namespace) -> None:
                 rec["status"] = "started"
                 upsert_clone_record(state, rec)
                 save_state(state)
-    except Exception:
+    except Exception as e:
         if not args.keep:
             print("ISO VM setup failed; removing partial files because --keep was not used")
             if installed_xml:
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
             if created_disk:
                 remove_file(disk_image, sudo=args.sudo, dry_run=args.dry_run)
-        raise
+        die(str(e))
 
     print()
     print(f"installer VM: {vm_name}")
@@ -2433,6 +2456,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
 
     image_dir = Path(data["image_dir"])
     xml_dir = Path(data["xml_dir"])
+    args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
 
@@ -2526,7 +2550,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
         )
         if args.enable_serial_console:
             customization_actions.append("enable libvirt serial console device ttyS0")
-    except Exception:
+    except Exception as e:
         # Avoid leaving a half-created clone image/XML when later setup fails.
         # The XML is only a staged definition at this point: virsh define has
         # not run yet, so deleting it cannot undefine a working guest.
@@ -2537,7 +2561,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
             if xml_path.exists() or args.dry_run:
                 print("clone setup failed; removing partial XML because --keep was not used")
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
-        raise
+        die(str(e))
 
     print(f"wrote XML: {xml_path}")
 

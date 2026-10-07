@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.6** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.7** (`vmfleet.py`). Python 3, standard library only.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -69,7 +69,7 @@ If you do not already have a base image, start with **New family from an install
 ./vmfleet.py clone lab --name lab-scratch --note "try the new kernel" --define --start --reset-machine-id --hostname lab-scratch
 ```
 
-`--define` / `--start` talk to libvirt. If `/var/lib/libvirt/images` or `/etc/libvirt/qemu` is not writable, vmfleet turns on `sudo` itself.
+`--define` / `--start` talk to libvirt. If `/var/lib/libvirt/images` or `/etc/libvirt/qemu` is not writable, vmfleet turns on `sudo` itself. ISOs under `$HOME` are copied into `/var/lib/libvirt/images` so qemu can open them.
 
 ### 3. Look around
 

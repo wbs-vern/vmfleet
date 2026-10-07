@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.6-net-start"
+VERSION = "0.9.7-iso-stage"
 
 
 def now_iso() -> str:
@@ -512,6 +512,46 @@ def install_file(src: Path, dest: Path, *, sudo: bool, dry_run: bool, mode: str 
         if not dry_run:
             shutil.copy2(src, dest)
             dest.chmod(int(mode, 8))
+
+
+def path_size(path: Path, *, sudo: bool) -> int | None:
+    try:
+        if path.exists():
+            return path.stat().st_size
+    except OSError:
+        pass
+    if sudo:
+        try:
+            return int(capture(["stat", "-c", "%s", str(path)], sudo=True))
+        except Exception:
+            return None
+    return None
+
+
+def stage_iso_for_qemu(iso_path: str, image_dir: Path, *, sudo: bool, dry_run: bool) -> str:
+    """Copy an ISO into a libvirt-readable dir so qemu is not blocked by /home perms."""
+    src = Path(iso_path).expanduser()
+    try:
+        src = src.resolve()
+    except OSError:
+        pass
+    if str(src).startswith("/var/lib/libvirt/"):
+        return str(src)
+    dest_dir = image_dir if str(image_dir).startswith("/var/lib/libvirt/") else Path("/var/lib/libvirt/images")
+    dest = dest_dir / src.name
+    try:
+        if dest.resolve() == src:
+            return str(src)
+    except OSError:
+        pass
+    src_size = path_size(src, sudo=False)
+    dest_size = path_size(dest, sudo=sudo)
+    if src_size is not None and dest_size == src_size:
+        print(f"note: using libvirt-readable ISO {dest}")
+        return str(dest)
+    print(f"note: copying ISO to {dest} so qemu can read it")
+    install_file(src, dest, sudo=sudo, dry_run=dry_run, mode="0644")
+    return str(dest)
 
 
 def remove_file(path: Path, *, sudo: bool, dry_run: bool) -> None:
@@ -1851,6 +1891,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
     args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
+    iso_path = stage_iso_for_qemu(iso_path, image_dir, sudo=args.sudo, dry_run=args.dry_run)
 
     if args.name:
         vm_name = args.name
@@ -2137,6 +2178,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
     args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
+    iso_path = stage_iso_for_qemu(iso_path, image_dir, sudo=args.sudo, dry_run=args.dry_run)
 
     if args.name:
         vm_name = args.name

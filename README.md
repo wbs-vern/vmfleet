@@ -53,28 +53,20 @@ sudo apt install -y libguestfs-tools
 
 ## Typical flow
 
+Examples are **one line** so zsh paste works. Trailing spaces after `\` make zsh treat the next line as a new command.
+
 If you do not already have a base image, start with **New family from an installer ISO**. The bundled `lab` profile is a q35/UEFI hardware skeleton (no disk); `iso-init` installs it into `~/.config/vmfleet` when it is missing.
 
 ### 1. Register an existing image as a profile
 
 ```bash
-./vmfleet.py init lab \
-  --base-image /var/lib/libvirt/images/lab-base.qcow2 \
-  --template-xml /etc/libvirt/qemu/lab.xml \
-  --name-prefix lab \
-  --memory-mib 4096 \
-  --vcpus 2
+./vmfleet.py init lab --base-image /var/lib/libvirt/images/lab-base.qcow2 --template-xml /etc/libvirt/qemu/lab.xml --name-prefix lab --memory-mib 4096 --vcpus 2
 ```
 
 ### 2. Clone from the current base
 
 ```bash
-./vmfleet.py clone lab \
-  --name lab-scratch \
-  --note "try the new kernel" \
-  --define --start \
-  --reset-machine-id \
-  --hostname lab-scratch
+./vmfleet.py clone lab --name lab-scratch --note "try the new kernel" --define --start --reset-machine-id --hostname lab-scratch
 ```
 
 `--define` / `--start` talk to libvirt. `--sudo` is available when virsh/file ops need it.
@@ -101,11 +93,7 @@ Promote notes work the same way (`--note`, `--note-file`, `--edit-note`).
 ### 5. Promote a good clone to a new base
 
 ```bash
-./vmfleet.py promote lab \
-  --clone lab-scratch \
-  --id 20260922-kernel \
-  --make-current \
-  --edit-note
+./vmfleet.py promote lab --clone lab-scratch --id 20260922-kernel --make-current --edit-note
 ```
 
 Then `set-current` if you need to point `current_base` at some other generation.
@@ -113,10 +101,7 @@ Then `set-current` if you need to point `current_base` at some other generation.
 ### 6. New family from an installer ISO
 
 ```bash
-./vmfleet.py iso-init sid \
-  --template-profile lab \
-  --iso ~/isos/debian-13.iso \
-  --define --start
+./vmfleet.py iso-init sid --template-profile lab --iso ~/isos/debian-13.iso --define --start
 
 # install the OS in the VM, shut it down, then:
 ./vmfleet.py finalize-init sid --vm <installer-domain>
@@ -130,11 +115,7 @@ Then `set-current` if you need to point `current_base` at some other generation.
 Xubuntu example:
 
 ```bash
-./vmfleet.py iso-init xubuntu \
-  --template-profile lab \
-  --iso ~/isos/xubuntu.iso \
-  --memory-mib 4096 \
-  --define --start
+./vmfleet.py iso-init xubuntu --template-profile lab --iso ~/isos/xubuntu.iso --memory-mib 4096 --define --start
 ```
 
 `iso` (without `iso-init`) boots an installer using an *existing* profile's hardware template and does not create a new family.

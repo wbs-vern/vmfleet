@@ -40,8 +40,18 @@ BUNDLED_EXAMPLES_DIR = Path(__file__).resolve().parent / "examples"
 DEBIAN_CD_BASE = "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"
 DEBIAN_13_ISO_NAME = "debian-13.iso"
 DEBIAN_13_NETINST_RE = re.compile(r"^debian-13\.\d+(?:\.\d+)?-amd64-netinst\.iso$")
+UBUNTU_FAMILY_ISO_RE = re.compile(
+    r"^(?P<flavor>ubuntu|xubuntu)-(?P<ver>\d+\.\d+(?:\.\d+)?)-"
+    r"(?P<kind>desktop|minimal|live-server)-(?P<arch>amd64)\.iso$"
+)
+UBUNTU_RELEASE_CANDIDATES = ("26.04.1", "26.04", "24.04.5", "24.04")
 DEFAULT_ISO_DIR = Path.home() / "isos"
-VERSION = "0.9.1-lab-iso"
+ISO_FETCH_HELP = (
+    "path to installer ISO; /isos and ./isos map to ~/isos; if missing, wget "
+    "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
+    "ubuntu/xubuntu-VERSION-*-amd64.iso"
+)
+VERSION = "0.9.2-ubuntu-iso"
 
 
 def now_iso() -> str:
@@ -197,26 +207,107 @@ def load_template_profile(profile: str) -> dict[str, Any]:
     die(f"profile not found: {profile} ({path})")
 
 
-def debian_13_netinst_url() -> str:
-    """Resolve the current Debian 13 amd64 netinst ISO from cdimage.debian.org."""
+def wget_text(url: str) -> str:
     require_tool("wget")
-    sums_url = DEBIAN_CD_BASE + "SHA256SUMS"
     try:
-        text = subprocess.check_output(["wget", "-qO-", sums_url], text=True, timeout=60)
+        return subprocess.check_output(["wget", "-qO-", url], text=True, timeout=60)
     except Exception as e:
-        die(f"could not fetch Debian ISO index {sums_url}: {e}")
+        raise RuntimeError(f"could not fetch {url}: {e}") from e
+
+
+def sha256_iso_names(text: str, pattern: re.Pattern[str]) -> list[str]:
     names: list[str] = []
     for line in text.splitlines():
         parts = line.split()
         if len(parts) < 2:
             continue
-        name = Path(parts[-1]).name
-        if DEBIAN_13_NETINST_RE.match(name):
+        name = Path(parts[-1].lstrip("*")).name
+        if pattern.match(name):
             names.append(name)
+    return names
+
+
+def iso_version_key(name: str) -> tuple[int, int, int]:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", name)
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def debian_13_netinst_url() -> str:
+    """Resolve the current Debian 13 amd64 netinst ISO from cdimage.debian.org."""
+    sums_url = DEBIAN_CD_BASE + "SHA256SUMS"
+    try:
+        text = wget_text(sums_url)
+    except RuntimeError as e:
+        die(str(e))
+    names = sha256_iso_names(text, DEBIAN_13_NETINST_RE)
     if not names:
         die(f"no debian-13 amd64 netinst ISO listed at {sums_url}")
     names.sort()
     return DEBIAN_CD_BASE + names[-1]
+
+
+def ubuntu_family_iso_url(name: str) -> str | None:
+    m = UBUNTU_FAMILY_ISO_RE.match(name)
+    if not m:
+        return None
+    flavor = m.group("flavor")
+    ver = m.group("ver")
+    if flavor == "xubuntu":
+        return f"https://cdimage.ubuntu.com/xubuntu/releases/{ver}/release/{name}"
+    return f"https://releases.ubuntu.com/{ver}/{name}"
+
+
+def current_ubuntu_family_iso(flavor: str, kind: str) -> tuple[str, str]:
+    """Return (url, remote_filename) for the newest matching Ubuntu-family ISO."""
+    pattern = re.compile(
+        rf"^{re.escape(flavor)}-\d+\.\d+(?:\.\d+)?-{re.escape(kind)}-amd64\.iso$"
+    )
+    if flavor == "xubuntu":
+        bases = [
+            f"https://cdimage.ubuntu.com/xubuntu/releases/{ver}/release/"
+            for ver in UBUNTU_RELEASE_CANDIDATES
+        ]
+    else:
+        bases = [f"https://releases.ubuntu.com/{ver}/" for ver in UBUNTU_RELEASE_CANDIDATES]
+    errors: list[str] = []
+    for base in bases:
+        sums_url = base + "SHA256SUMS"
+        try:
+            text = wget_text(sums_url)
+        except RuntimeError as e:
+            errors.append(str(e))
+            continue
+        names = sha256_iso_names(text, pattern)
+        if names:
+            names.sort(key=iso_version_key)
+            filename = names[-1]
+            return base + filename, filename
+    detail = "; ".join(errors) if errors else "no matching ISO in SHA256SUMS"
+    die(f"could not resolve current {flavor} {kind} amd64 ISO: {detail}")
+
+
+def downloadable_iso(name: str) -> tuple[str, str] | None:
+    """Return (url, label) for an ISO vmfleet knows how to wget, else None."""
+    if name == DEBIAN_13_ISO_NAME:
+        return debian_13_netinst_url(), "current Debian 13 amd64 netinst"
+    aliases = {
+        "xubuntu.iso": ("xubuntu", "desktop"),
+        "xubuntu-desktop.iso": ("xubuntu", "desktop"),
+        "xubuntu-minimal.iso": ("xubuntu", "minimal"),
+        "ubuntu.iso": ("ubuntu", "desktop"),
+        "ubuntu-desktop.iso": ("ubuntu", "desktop"),
+        "ubuntu-server.iso": ("ubuntu", "live-server"),
+    }
+    if name in aliases:
+        flavor, kind = aliases[name]
+        url, remote = current_ubuntu_family_iso(flavor, kind)
+        return url, f"current {flavor} {kind} ({remote})"
+    url = ubuntu_family_iso_url(name)
+    if url:
+        return url, name
+    return None
 
 
 def resolve_iso_path(path: str | Path) -> Path:
@@ -237,17 +328,18 @@ def resolve_iso_path(path: str | Path) -> Path:
 
 
 def ensure_iso(path: str | Path, *, dry_run: bool = False) -> str:
-    """Return an existing ISO path, or wget Debian 13 if the name is debian-13.iso."""
+    """Return an existing ISO path, or wget a known Debian/Ubuntu/Xubuntu image."""
     p = resolve_iso_path(path)
     if p.exists():
         if not p.is_file():
             die(f"ISO image is not a regular file: {p}")
         return str(p.resolve())
-    if p.name != DEBIAN_13_ISO_NAME:
+    spec = downloadable_iso(p.name)
+    if spec is None:
         die(f"ISO image does not exist: {p}")
-    url = debian_13_netinst_url()
+    url, label = spec
     print(f"ISO not found: {p}")
-    print(f"downloading current Debian 13 amd64 netinst to {p}")
+    print(f"downloading {label} to {p}")
     print(f"  {url}")
     if dry_run:
         print(f"$ mkdir -p {shell_quote(str(p.parent))}")
@@ -3757,7 +3849,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("iso", aliases=[".iso"], help="create a fresh VM that boots an installer ISO")
     s.add_argument("profile", help="profile to reuse for image/xml dirs, memory/vcpus, network, and hardware template")
-    s.add_argument("--iso", required=True, help="path to installer ISO; /isos and ./isos map to ~/isos; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
+    s.add_argument("--iso", required=True, help=ISO_FETCH_HELP)
     s.add_argument("--base", help="base id whose stored template XML should be reused; default is current_base")
     s.add_argument("--template-xml", help="override the profile template XML for this installer VM")
     s.add_argument("--name", help="explicit VM/domain name; default is based on the ISO filename")
@@ -3780,7 +3872,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("profile", help="new profile name to create")
     s.add_argument("--template-profile", required=True, help="profile to borrow hardware defaults/template from; missing bundled examples (lab) are installed automatically")
     s.add_argument("--template-base", help="base id in the template profile; default is that profile's current_base")
-    s.add_argument("--iso", required=True, help="path to installer ISO; /isos and ./isos map to ~/isos; if named debian-13.iso and missing, wget the current Debian 13 amd64 netinst")
+    s.add_argument("--iso", required=True, help=ISO_FETCH_HELP)
     s.add_argument("--template-xml", help="override the template profile's stored template XML")
     s.add_argument("--base-id", help="suggested base id to use later with finalize-init; default is the installer disk stem")
     s.add_argument("--name-prefix", help="name prefix for the new profile; default is the new profile name")

@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.1** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.2** (`vmfleet.py`). Python 3, standard library only.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -43,7 +43,7 @@ On the libvirt host:
 
 - Python 3
 - `virsh`, `qemu-img`
-- `wget` to fetch `~/isos/debian-13.iso` when that path is missing
+- `wget` to fetch missing installer ISOs (`debian-13.iso`, `ubuntu.iso`, `xubuntu.iso`, or an official `ubuntu`/`xubuntu-VERSION-*-amd64.iso`)
 - `libguestfs-tools` (`virt-customize`, guestfish) for guest-customize and clone provisioning
 
 ```bash
@@ -125,6 +125,17 @@ Then `set-current` if you need to point `current_base` at some other generation.
 - `--template-profile lab` uses `examples/lab.json` + `examples/lab-template.xml` if `~/.config/vmfleet/profiles/lab.json` does not exist yet.
 - `/isos` and `./isos` are treated as `~/isos` so the download never tries to write `/isos`.
 - If `~/isos/debian-13.iso` is missing, vmfleet `wget`s the current Debian 13 amd64 netinst from cdimage.debian.org into that path.
+- Ubuntu/Xubuntu aliases: `~/isos/ubuntu.iso`, `~/isos/ubuntu-server.iso`, `~/isos/xubuntu.iso` (current 26.04.x desktop/server/Xubuntu). Official names like `xubuntu-26.04.1-desktop-amd64.iso` are fetched from cdimage/releases when missing.
+
+Xubuntu example:
+
+```bash
+./vmfleet.py iso-init xubuntu \
+  --template-profile lab \
+  --iso ~/isos/xubuntu.iso \
+  --memory-mib 4096 \
+  --define --start
+```
 
 `iso` (without `iso-init`) boots an installer using an *existing* profile's hardware template and does not create a new family.
 

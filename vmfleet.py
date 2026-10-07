@@ -46,12 +46,19 @@ UBUNTU_FAMILY_ISO_RE = re.compile(
 )
 UBUNTU_RELEASE_CANDIDATES = ("26.04.1", "26.04", "24.04.5", "24.04")
 DEFAULT_ISO_DIR = Path.home() / "isos"
+PROFILE_ISO_ALIASES = {
+    "xubuntu": "xubuntu.iso",
+    "ubuntu": "ubuntu.iso",
+    "ubuntu-server": "ubuntu-server.iso",
+    "debian": "debian-13.iso",
+    "sid": "debian-13.iso",
+}
 ISO_FETCH_HELP = (
     "path to installer ISO; /isos and ./isos map to ~/isos; if missing, wget "
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.3-auto-sudo"
+VERSION = "0.9.4-iso-init-defaults"
 
 
 def now_iso() -> str:
@@ -1777,7 +1784,8 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
     template_data = load_template_profile(args.template_profile)
     state = load_state()
 
-    iso_path = ensure_iso(args.iso, dry_run=args.dry_run)
+    iso_arg = args.iso or str(DEFAULT_ISO_DIR / PROFILE_ISO_ALIASES.get(args.profile, f"{args.profile}.iso"))
+    iso_path = ensure_iso(iso_arg, dry_run=args.dry_run)
     template_bid, template_base = current_base(template_data, args.template_base)
     template_xml = getattr(args, "template_xml", None) or template_base.get("template_xml")
     if not template_xml or not Path(template_xml).exists():
@@ -3894,9 +3902,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("iso-init", help="create a new bootstrap profile and launch an installer ISO for it")
     s.add_argument("profile", help="new profile name to create")
-    s.add_argument("--template-profile", required=True, help="profile to borrow hardware defaults/template from; missing bundled examples (lab) are installed automatically")
+    s.add_argument("--template-profile", default="lab", help="profile to borrow hardware defaults/template from; default lab; missing bundled examples are installed automatically")
     s.add_argument("--template-base", help="base id in the template profile; default is that profile's current_base")
-    s.add_argument("--iso", required=True, help=ISO_FETCH_HELP)
+    s.add_argument("--iso", help=ISO_FETCH_HELP + "; default ~/isos/<profile>.iso")
     s.add_argument("--template-xml", help="override the template profile's stored template XML")
     s.add_argument("--base-id", help="suggested base id to use later with finalize-init; default is the installer disk stem")
     s.add_argument("--name-prefix", help="name prefix for the new profile; default is the new profile name")

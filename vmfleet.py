@@ -58,7 +58,10 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.8-guest-user"
+VERSION = "0.9.9-openclaw-nvm"
+NVM_INSTALL_VERSION = "v0.41.0"
+NVM_NODE_VERSION = "26"
+DEFAULT_OPENCLAW_GITHUB_TOKEN = Path.home() / ".config/openclaw/github_token"
 
 
 def now_iso() -> str:
@@ -1238,6 +1241,11 @@ def resolve_provisioning_request(args: argparse.Namespace) -> dict[str, Any] | N
         die(f"--install-extras was requested, but [extras], [plugins], [extra-configs], and [extra-dirs] are all empty in {plan['path']}")
     if getattr(args, "openclaw_extras", False) and not getattr(args, "install_extras", False):
         die("--openclaw-extras is an extension of --install-extras; pass both flags")
+    if getattr(args, "openclaw_extras", False) and not plan["guest_user"]:
+        die(
+            "--openclaw-extras needs a guest user.\n"
+            "Set [guest] user = NAME in the provisioning recipe, or pass --guest-user NAME."
+        )
     if getattr(args, "make_default_shell_zsh", False) and not plan["guest_user"]:
         die(
             "--make-default-shell-zsh needs a guest user.\n"
@@ -1255,6 +1263,7 @@ def resolve_provisioning_request(args: argparse.Namespace) -> dict[str, Any] | N
         "extras": selected_extras,
         "plugins": selected_plugins,
         "openclaw_extras": bool(getattr(args, "openclaw_extras", False)),
+        "openclaw_github_token_file": getattr(args, "openclaw_github_token_file", None),
         "make_default_shell_zsh": bool(getattr(args, "make_default_shell_zsh", False)),
     }
 
@@ -1302,6 +1311,32 @@ def write_temp_upload_file(content: bytes, *, prefix: str) -> Path:
 OPENCLAW_COMPLETION_SNIPPET_TEMPLATE = """# OpenClaw Completion
 [ -f "{home}/.openclaw/completions/openclaw.zsh" ] && source "{home}/.openclaw/completions/openclaw.zsh"
 """
+
+
+def resolve_openclaw_github_token_file(path: str | None) -> Path | None:
+    """Return a host token file to copy, or None if the default path is absent."""
+    explicit = bool(path)
+    p = Path(path).expanduser() if path else DEFAULT_OPENCLAW_GITHUB_TOKEN
+    if p.is_file():
+        return p.resolve()
+    if explicit:
+        die(f"--openclaw-github-token-file does not exist: {p}")
+    return None
+
+
+def openclaw_nvm_install_command(guest_user: str) -> str:
+    """Install nvm, Node 26, and openclaw as the guest user."""
+    url = f"https://raw.githubusercontent.com/nvm-sh/nvm/{NVM_INSTALL_VERSION}/install.sh"
+    inner = (
+        "set -e; "
+        "export NVM_DIR=\"$HOME/.nvm\"; "
+        f"curl -fsSL {url} | bash; "
+        ". \"$NVM_DIR/nvm.sh\"; "
+        f"nvm install {NVM_NODE_VERSION}; "
+        "npm install -g openclaw@latest --allow-scripts=openclaw; "
+        "mkdir -p \"$HOME/.config/openclaw\""
+    )
+    return f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(inner)}"
 
 
 def maybe_patch_zshrc_for_openclaw(host_path: Path, *, guest_home: str, openclaw_extras: bool) -> tuple[Path, str | None]:
@@ -1503,6 +1538,7 @@ def apply_guest_customizations(
     extras = list(provisioning.get("extras") or [])
     plugins = list(provisioning.get("plugins") or [])
     openclaw_extras = bool(provisioning.get("openclaw_extras", False))
+    openclaw_github_token_file = provisioning.get("openclaw_github_token_file")
     guest_user = provisioning.get("guest_user") or None
     guest_home = str(provisioning.get("guest_home") or "")
     make_default_shell_zsh = bool(provisioning.get("make_default_shell_zsh", False))
@@ -1515,6 +1551,7 @@ def apply_guest_customizations(
         or extras
         or plugins
         or make_default_shell_zsh
+        or openclaw_extras
     )
     if needs_guest_user and not dry_run:
         chosen = resolve_guest_user_for_image(
@@ -1727,14 +1764,39 @@ def apply_guest_customizations(
             post_upload_commands.append(f"rm -f {shell_quote(guest_archive)}")
             actions.append(f"install Oh My Zsh plugin {plugin_name} -> {plugin_root}/{plugin_name}")
 
+    if openclaw_extras:
+        if not guest_user or not guest_home:
+            die("--openclaw-extras requires a guest user and [guest] home")
+        config_dir = f"{guest_home.rstrip('/')}/.config/openclaw"
+        pre_upload_commands.append(
+            f"install -d -m 0700 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(config_dir)}"
+        )
+        actions.append(f"create {config_dir}")
+        token_src = resolve_openclaw_github_token_file(
+            str(openclaw_github_token_file) if openclaw_github_token_file else None
+        )
+        if token_src:
+            token_dest = f"{config_dir}/github_token"
+            uploads.append((token_src, token_dest, "0600", f"{guest_user}:{guest_user}"))
+            actions.append(f"copy host GitHub token to {token_dest}")
+        else:
+            print(
+                "note: no host GitHub token at "
+                f"{DEFAULT_OPENCLAW_GITHUB_TOKEN}; guest ~/.config/openclaw/github_token not copied. "
+                "Pass --openclaw-github-token-file PATH to copy one."
+            )
+        post_upload_commands.append(openclaw_nvm_install_command(guest_user))
+        actions.append(
+            f"install nvm {NVM_INSTALL_VERSION}, Node {NVM_NODE_VERSION}, and openclaw@latest for {guest_user}"
+        )
+
     if not uploads and not pre_upload_commands and not post_upload_commands and not packages:
         return []
 
     require_tool("virt-customize")
     cmd = ["virt-customize"]
-    # Package installation and extras usually need guest network access. Request
-    # it explicitly rather than depending on a distro/version default.
-    if packages or extras:
+    # Package installation, extras, and OpenClaw nvm/npm install need guest network.
+    if packages or extras or openclaw_extras:
         cmd.append("--network")
     cmd += ["-a", str(image)]
 
@@ -4120,7 +4182,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--install-packages", action="store_true", help="install [packages] items from --provision before first boot")
     s.add_argument("--install-configs", action="store_true", help="install [configs] host-to-guest files from --provision")
     s.add_argument("--install-extras", action="store_true", help="run [extras], copy [plugins], [extra-configs], and [extra-dirs] from --provision; review the recipe first")
-    s.add_argument("--openclaw-extras", action="store_true", help="when copying .zshrc from [extra-configs], append OpenClaw completion sourcing before upload")
+    s.add_argument("--openclaw-extras", action="store_true", help="OpenClaw guest setup: zsh completion, nvm+Node 26, npm openclaw@latest, ~/.config/openclaw, and copy host GitHub token if present")
+    s.add_argument("--openclaw-github-token-file", metavar="PATH", help="host token file copied to guest ~/.config/openclaw/github_token; default ~/.config/openclaw/github_token")
     s.add_argument("--make-default-shell-zsh", action="store_true", help="set the provisioning guest user's default shell to zsh")
     s.set_defaults(func=cmd_clone)
 
@@ -4206,7 +4269,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--install-packages", action="store_true", help="install [packages] items from --provision before first boot")
     s.add_argument("--install-configs", action="store_true", help="install [configs] host-to-guest files from --provision")
     s.add_argument("--install-extras", action="store_true", help="run [extras], copy [plugins], [extra-configs], and [extra-dirs] from --provision; review the recipe first")
-    s.add_argument("--openclaw-extras", action="store_true", help="when copying .zshrc from [extra-configs], append OpenClaw completion sourcing before upload")
+    s.add_argument("--openclaw-extras", action="store_true", help="OpenClaw guest setup: zsh completion, nvm+Node 26, npm openclaw@latest, ~/.config/openclaw, and copy host GitHub token if present")
+    s.add_argument("--openclaw-github-token-file", metavar="PATH", help="host token file copied to guest ~/.config/openclaw/github_token; default ~/.config/openclaw/github_token")
     s.add_argument("--make-default-shell-zsh", action="store_true", help="set the provisioning guest user's default shell to zsh")
     s.add_argument("--sudo", action="store_true", help="use sudo for virt-customize and virsh inspection")
     s.add_argument("--dry-run", action="store_true")

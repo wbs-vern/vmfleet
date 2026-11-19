@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.7** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.8** (`vmfleet.py`). Python 3, standard library only.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -134,7 +134,7 @@ Useful flags:
 - `--write-file GUEST_PATH=HOST_FILE` / `--write-text GUEST_PATH=TEXT`
 - `--provision vmfleet.ini` plus `--install-packages`, `--install-configs`, `--install-extras`, `--openclaw-extras`, `--make-default-shell-zsh`
 
-See `vmfleet.ini` for a recipe skeleton. Set `[guest] user` to the Linux account *inside the guest*. `{user}` and `{home}` expand from that section. Host paths like `~/.vimrc` are relative to whoever runs vmfleet.
+See `vmfleet.ini` for a recipe skeleton. Set `[guest] user` to the Linux account *inside the guest* (not the host). The example uses `debian`; Xubuntu images often have `candr` or `ubuntu`. `{user}` and `{home}` expand from that section. If that account is missing, vmfleet reads the image passwd and uses `--guest-user`, `--sudoers-nopasswd`, or the only uid>=1000 login. Host paths like `~/.vimrc` are relative to whoever runs vmfleet.
 
 `--install-extras` runs arbitrary commands from `[extras]` and copies plugins/dotfiles. Read the recipe before using it.
 

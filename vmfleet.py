@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.7-iso-stage"
+VERSION = "0.9.8-guest-user"
 
 
 def now_iso() -> str:
@@ -1379,6 +1379,92 @@ def make_plugin_archive(plugin: dict[str, str]) -> Path:
             pass
         raise
 
+def guest_passwd_map(image: str | Path, *, sudo: bool) -> dict[str, int]:
+    """Read username -> uid from the guest image /etc/passwd."""
+    require_tool("virt-cat")
+    full = sudo_prefix(sudo) + ["virt-cat", "-a", str(image), "/etc/passwd"]
+    try:
+        out = subprocess.check_output(full, text=True, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        die(
+            f"could not read guest /etc/passwd from {image}: {e}\n"
+            "Install libguestfs-tools, or pass --guest-user NAME matching an account in the image."
+        )
+    users: dict[str, int] = {}
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            users[parts[0]] = int(parts[2])
+        except ValueError:
+            continue
+    return users
+
+
+def resolve_guest_user_for_image(
+    image: str | Path,
+    *,
+    requested: str | None,
+    sudoers: list[str],
+    sudo: bool,
+) -> str:
+    """Pick a user that actually exists in the guest image."""
+    users = guest_passwd_map(image, sudo=sudo)
+    logins = {
+        name: uid
+        for name, uid in users.items()
+        if uid >= 1000 and name not in {"nobody", "nfsnobody"}
+    }
+    if requested and requested in users:
+        return requested
+    if requested:
+        print(f"note: guest user {requested!r} does not exist in this image")
+    for name in sudoers:
+        if name in users:
+            print(f"note: using existing guest account {name!r} from --sudoers-nopasswd")
+            return name
+    if len(logins) == 1:
+        name = next(iter(logins))
+        print(f"note: using existing guest account {name!r} (only uid>=1000 user in image)")
+        return name
+    found = (
+        ", ".join(f"{n} (uid {uid})" for n, uid in sorted(logins.items(), key=lambda kv: kv[1]))
+        or "none"
+    )
+    die(
+        f"guest user {requested!r} does not exist in this image.\n"
+        f"login accounts: {found}\n"
+        "Pass --guest-user NAME for the account inside the guest "
+        "(Xubuntu/Ubuntu installer accounts are often candr or ubuntu, not debian)."
+    )
+
+
+def reload_provisioning_for_user(provisioning: dict[str, Any], user: str) -> dict[str, Any]:
+    """Re-expand recipe paths/commands for a guest user that exists in the image."""
+    path = provisioning.get("path")
+    if not path:
+        provisioning["guest_user"] = user
+        provisioning["guest_home"] = f"/home/{user}"
+        return provisioning
+    fresh = load_provisioning_recipe(path, guest_user_override=user)
+
+    def remap(selected: list[Any], fresh_items: list[Any], key: str) -> list[Any]:
+        by_key = {str(item.get(key)): item for item in fresh_items if item.get(key) is not None}
+        return [by_key.get(str(item.get(key)), item) for item in selected]
+
+    provisioning["guest_user"] = fresh["guest_user"]
+    provisioning["guest_home"] = fresh["guest_home"]
+    provisioning["configs"] = remap(list(provisioning.get("configs") or []), fresh["configs"], "host_path")
+    provisioning["extra_configs"] = remap(list(provisioning.get("extra_configs") or []), fresh["extra_configs"], "host_path")
+    provisioning["extra_dirs"] = remap(list(provisioning.get("extra_dirs") or []), fresh["extra_dirs"], "host_dir")
+    by_name = {item.get("name"): item for item in fresh["extras"]}
+    provisioning["extras"] = [by_name.get(item.get("name"), item) for item in (provisioning.get("extras") or [])]
+    by_plugin = {item.get("name"): item for item in fresh["plugins"]}
+    provisioning["plugins"] = [by_plugin.get(item.get("name"), item) for item in (provisioning.get("plugins") or [])]
+    return provisioning
+
+
 def apply_guest_customizations(
     *,
     image: str | Path,
@@ -1420,6 +1506,32 @@ def apply_guest_customizations(
     guest_user = provisioning.get("guest_user") or None
     guest_home = str(provisioning.get("guest_home") or "")
     make_default_shell_zsh = bool(provisioning.get("make_default_shell_zsh", False))
+
+    needs_guest_user = bool(
+        guest_user
+        or provision_configs
+        or extra_configs
+        or extra_dirs
+        or extras
+        or plugins
+        or make_default_shell_zsh
+    )
+    if needs_guest_user and not dry_run:
+        chosen = resolve_guest_user_for_image(
+            image,
+            requested=guest_user,
+            sudoers=sudoers_nopasswd,
+            sudo=sudo,
+        )
+        if chosen != guest_user:
+            provisioning = reload_provisioning_for_user(provisioning, chosen)
+            guest_user = provisioning.get("guest_user") or chosen
+            guest_home = str(provisioning.get("guest_home") or f"/home/{chosen}")
+            provision_configs = list(provisioning.get("configs") or [])
+            extra_configs = list(provisioning.get("extra_configs") or [])
+            extra_dirs = list(provisioning.get("extra_dirs") or [])
+            extras = list(provisioning.get("extras") or [])
+            plugins = list(provisioning.get("plugins") or [])
 
     actions: list[str] = []
     uploads: list[tuple[Path, str, str, str | None]] = []

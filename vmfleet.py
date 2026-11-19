@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.9-openclaw-nvm"
+VERSION = "0.9.10-nvm-zshrc"
 NVM_INSTALL_VERSION = "v0.41.0"
 NVM_NODE_VERSION = "26"
 DEFAULT_OPENCLAW_GITHUB_TOKEN = Path.home() / ".config/openclaw/github_token"
@@ -1312,6 +1312,12 @@ OPENCLAW_COMPLETION_SNIPPET_TEMPLATE = """# OpenClaw Completion
 [ -f "{home}/.openclaw/completions/openclaw.zsh" ] && source "{home}/.openclaw/completions/openclaw.zsh"
 """
 
+OPENCLAW_NVM_SNIPPET = """# NVM (vmfleet --openclaw-extras)
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
+"""
+
 
 def resolve_openclaw_github_token_file(path: str | None) -> Path | None:
     """Return a host token file to copy, or None if the default path is absent."""
@@ -1333,27 +1339,56 @@ def openclaw_nvm_install_command(guest_user: str) -> str:
         f"curl -fsSL {url} | bash; "
         ". \"$NVM_DIR/nvm.sh\"; "
         f"nvm install {NVM_NODE_VERSION}; "
+        f"nvm alias default {NVM_NODE_VERSION}; "
         "npm install -g openclaw@latest --allow-scripts=openclaw; "
-        "mkdir -p \"$HOME/.config/openclaw\""
+        "mkdir -p \"$HOME/.config/openclaw\"; "
+        "test -s \"$NVM_DIR/nvm.sh\"; "
+        "command -v node >/dev/null; "
+        "command -v openclaw >/dev/null"
+    )
+    return f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(inner)}"
+
+
+def openclaw_nvm_shell_rc_command(guest_user: str) -> str:
+    """Source nvm from zsh/bash rc files. nvm install.sh only patches the shell that ran it."""
+    inner = (
+        "set -e; "
+        "marker='NVM (vmfleet --openclaw-extras)'; "
+        "for rc in \"$HOME/.zshrc\" \"$HOME/.zprofile\" \"$HOME/.bashrc\"; do "
+        "touch \"$rc\"; "
+        "if ! grep -q \"$marker\" \"$rc\"; then "
+        "printf '%s\\n' '' "
+        "'# NVM (vmfleet --openclaw-extras)' "
+        "'export NVM_DIR=\"$HOME/.nvm\"' "
+        "'[ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\"' "
+        "'[ -s \"$NVM_DIR/bash_completion\" ] && . \"$NVM_DIR/bash_completion\"' "
+        ">> \"$rc\"; "
+        "fi; "
+        "done"
     )
     return f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(inner)}"
 
 
 def maybe_patch_zshrc_for_openclaw(host_path: Path, *, guest_home: str, openclaw_extras: bool) -> tuple[Path, str | None]:
-    """Return original or temporary .zshrc, optionally with OpenClaw completion appended."""
+    """Return original or temporary .zshrc, optionally with OpenClaw completion and nvm appended."""
     if not openclaw_extras:
         return host_path, None
 
     content = host_path.read_text(encoding="utf-8")
-    snippet = OPENCLAW_COMPLETION_SNIPPET_TEMPLATE.format(home=guest_home).rstrip() + "\n"
-    marker = "# OpenClaw Completion"
-    if marker not in content:
-        if content and not content.endswith("\n"):
-            content += "\n"
-        content += "\n" + snippet
-        action = "append OpenClaw completion to copied .zshrc"
+    added: list[str] = []
+    for marker, snippet in (
+        ("# OpenClaw Completion", OPENCLAW_COMPLETION_SNIPPET_TEMPLATE.format(home=guest_home)),
+        ("# NVM (vmfleet --openclaw-extras)", OPENCLAW_NVM_SNIPPET),
+    ):
+        if marker not in content:
+            if content and not content.endswith("\n"):
+                content += "\n"
+            content += "\n" + snippet.rstrip() + "\n"
+            added.append(marker)
+    if added:
+        action = "append " + ", ".join(added) + " to copied .zshrc"
     else:
-        action = "OpenClaw completion already present in copied .zshrc"
+        action = "OpenClaw nvm/completion snippets already present in copied .zshrc"
 
     tmp = write_temp_upload_file(content.encode("utf-8"), prefix="vmfleet-zshrc-")
     return tmp, action
@@ -1786,9 +1821,11 @@ def apply_guest_customizations(
                 "Pass --openclaw-github-token-file PATH to copy one."
             )
         post_upload_commands.append(openclaw_nvm_install_command(guest_user))
+        post_upload_commands.append(openclaw_nvm_shell_rc_command(guest_user))
         actions.append(
             f"install nvm {NVM_INSTALL_VERSION}, Node {NVM_NODE_VERSION}, and openclaw@latest for {guest_user}"
         )
+        actions.append("source nvm from guest .zshrc/.zprofile/.bashrc")
 
     if not uploads and not pre_upload_commands and not post_upload_commands and not packages:
         return []

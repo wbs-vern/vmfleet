@@ -58,10 +58,11 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.13-gitconfig-cache"
+VERSION = "0.9.15-gh"
 NVM_INSTALL_VERSION = "v0.41.0"
 NVM_NODE_VERSION = "26"
-DEFAULT_OPENCLAW_GITHUB_TOKEN = Path.home() / ".config/openclaw/github_token"
+DEFAULT_OPENCLAW_CONFIG_DIR = Path.home() / ".config/openclaw"
+DEFAULT_OPENCLAW_GITHUB_TOKEN = DEFAULT_OPENCLAW_CONFIG_DIR / "github_token"
 
 
 def now_iso() -> str:
@@ -1319,15 +1320,80 @@ export NVM_DIR="$HOME/.nvm"
 """
 
 
+def operator_home() -> Path:
+    """Home of the person who invoked vmfleet, even if the process is root via sudo."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and os.geteuid() == 0:
+        try:
+            import pwd
+
+            return Path(pwd.getpwnam(sudo_user).pw_dir)
+        except KeyError:
+            return Path("/home") / sudo_user
+    return Path.home()
+
+
+def operator_openclaw_config_dir() -> Path:
+    return operator_home() / ".config/openclaw"
+
+
 def resolve_openclaw_github_token_file(path: str | None) -> Path | None:
     """Return a host token file to copy, or None if the default path is absent."""
-    explicit = bool(path)
-    p = Path(path).expanduser() if path else DEFAULT_OPENCLAW_GITHUB_TOKEN
-    if p.is_file():
-        return p.resolve()
-    if explicit:
-        die(f"--openclaw-github-token-file does not exist: {p}")
+    candidates: list[Path] = []
+    if path:
+        candidates.append(Path(path).expanduser())
+    else:
+        candidates.append(operator_home() / ".config/openclaw/github_token")
+        candidates.append(Path.home() / ".config/openclaw/github_token")
+        sudo_user = os.environ.get("SUDO_USER")
+        if sudo_user:
+            candidates.append(Path("/home") / sudo_user / ".config/openclaw/github_token")
+    seen: set[str] = set()
+    tried: list[str] = []
+    for raw in candidates:
+        tried.append(str(raw))
+        try:
+            p = raw.expanduser().resolve()
+        except OSError:
+            continue
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        if p.is_file():
+            return p
+    if path:
+        die(
+            f"--openclaw-github-token-file does not exist: {path}\n"
+            "looked at: " + ", ".join(tried)
+        )
     return None
+
+
+def github_cli_apt_install_command() -> str:
+    """Install gh from cli.github.com, not a distro snapshot or snap."""
+    return (
+        "sh -c "
+        + shell_quote(
+            "set -e; "
+            "install -d -m 0755 /etc/apt/keyrings; "
+            "if command -v curl >/dev/null; then "
+            "curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; "
+            "elif command -v wget >/dev/null; then "
+            "wget -qO /etc/apt/keyrings/githubcli-archive-keyring.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg; "
+            "else "
+            "apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y curl; "
+            "curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; "
+            "fi; "
+            "chmod 0644 /etc/apt/keyrings/githubcli-archive-keyring.gpg; "
+            "arch=$(dpkg --print-architecture); "
+            "printf '%s\\n' \"deb [arch=$arch signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" "
+            "> /etc/apt/sources.list.d/github-cli.list; "
+            "apt-get update; "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y gh; "
+            "command -v gh >/dev/null"
+        )
+    )
 
 
 def firefox_mozilla_apt_install_command() -> str:
@@ -1722,6 +1788,11 @@ def apply_guest_customizations(
         )
         actions.append("set Firefox as the default web browser")
 
+    gh_requested = any(pkg.split("=", 1)[0].strip() == "gh" for pkg in packages)
+    if gh_requested:
+        pre_upload_commands.insert(0, github_cli_apt_install_command())
+        actions.append("install GitHub CLI (gh) from cli.github.com")
+
     if sync_netplan_mac:
         if not mac_address:
             die("cannot sync netplan MAC because no MAC address was available")
@@ -1899,19 +1970,59 @@ def apply_guest_customizations(
             f"install -d -m 0700 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(config_dir)}"
         )
         actions.append(f"create {config_dir}")
+        host_cfg = operator_openclaw_config_dir()
+        if host_cfg.is_dir():
+            archive = make_directory_contents_archive(
+                host_cfg,
+                prefix="vmfleet-openclaw-config-",
+            )
+            temp_paths.append(archive)
+            guest_archive = "/tmp/vmfleet-openclaw-config.tar.gz"
+            uploads.append((archive, guest_archive, "0644", None))
+            post_upload_commands.append(
+                f"tar -xzf {shell_quote(guest_archive)} -C {shell_quote(config_dir)}"
+            )
+            post_upload_commands.append(
+                f"chown -R {shell_quote(guest_user)}:{shell_quote(guest_user)} {shell_quote(config_dir)}"
+            )
+            post_upload_commands.append(f"chmod 0700 {shell_quote(config_dir)}")
+            post_upload_commands.append(f"rm -f {shell_quote(guest_archive)}")
+            actions.append(f"copy host {host_cfg} -> {config_dir}")
+        else:
+            print(f"note: no host OpenClaw config dir at {host_cfg}; not copied")
         token_src = resolve_openclaw_github_token_file(
             str(openclaw_github_token_file) if openclaw_github_token_file else None
         )
+        token_dest = f"{config_dir}/github_token"
         if token_src:
-            token_dest = f"{config_dir}/github_token"
-            uploads.append((token_src, token_dest, "0600", f"{guest_user}:{guest_user}"))
-            actions.append(f"copy host GitHub token to {token_dest}")
-        else:
-            print(
-                "note: no host GitHub token at "
-                f"{DEFAULT_OPENCLAW_GITHUB_TOKEN}; guest ~/.config/openclaw/github_token not copied. "
-                "Pass --openclaw-github-token-file PATH to copy one."
+            token_tmp = "/tmp/vmfleet-github-token"
+            uploads.append((token_src, token_tmp, "0600", None))
+            post_upload_commands.append(
+                f"install -m 0600 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} "
+                f"{shell_quote(token_tmp)} {shell_quote(token_dest)}"
             )
+            post_upload_commands.append(f"rm -f {shell_quote(token_tmp)}")
+            actions.append(f"copy host GitHub token to {token_dest}")
+        elif host_cfg.is_dir() and (host_cfg / "github_token").is_file():
+            post_upload_commands.append(f"chmod 0600 {shell_quote(token_dest)} || true")
+            actions.append(f"keep github_token from copied OpenClaw config at {token_dest}")
+        else:
+            die(
+                "--openclaw-extras needs a host GitHub token.\n"
+                f"  looked for: {operator_home() / '.config/openclaw/github_token'}\n"
+                "  or pass --openclaw-github-token-file PATH"
+            )
+        post_upload_commands.append(f"test -s {shell_quote(token_dest)}")
+        if gh_requested:
+            auth = (
+                "if [ -s \"$HOME/.config/openclaw/github_token\" ]; then "
+                "gh auth login --hostname github.com --with-token < \"$HOME/.config/openclaw/github_token\" || true; "
+                "fi"
+            )
+            post_upload_commands.append(
+                f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(auth)}"
+            )
+            actions.append(f"gh auth login for {guest_user} from github_token")
         post_upload_commands.append(openclaw_nvm_install_command(guest_user))
         post_upload_commands.append(openclaw_nvm_shell_rc_command(guest_user))
         actions.append(
@@ -1945,7 +2056,7 @@ def apply_guest_customizations(
     # zsh is present before changing a login shell or running oh-my-zsh.
     apt_packages = [
         pkg for pkg in packages
-        if pkg.split("=", 1)[0].strip() not in {"firefox", "firefox-esr"}
+        if pkg.split("=", 1)[0].strip() not in {"firefox", "firefox-esr", "gh"}
     ]
     if apt_packages:
         cmd += ["--install", ",".join(apt_packages)]

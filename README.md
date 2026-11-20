@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.13** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.15** (`vmfleet.py`). Python 3, standard library only.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -132,8 +132,8 @@ Useful flags:
 - `--enable-serial-console` — `virsh console` via ttyS0
 - `--sudoers-nopasswd USER`
 - `--write-file GUEST_PATH=HOST_FILE` / `--write-text GUEST_PATH=TEXT`
-- `--provision vmfleet.ini` plus `--install-packages`, `--install-configs`, `--install-extras`, `--openclaw-extras`, `--make-default-shell-zsh`. If `firefox` is in `[packages]`, vmfleet installs Mozilla's `.deb` (not the Ubuntu snap stub) and makes it the default browser.
-- `--openclaw-extras` also installs nvm `v0.41.0`, Node 26, `openclaw@latest`, and `~/.config/openclaw`, and sources nvm from `.zshrc` (install.sh only patches bash). If `~/.config/openclaw/github_token` exists on the host, it is copied into the guest (mode 0600). Override with `--openclaw-github-token-file PATH`.
+- `--provision vmfleet.ini` plus `--install-packages`, `--install-configs`, `--install-extras`, `--openclaw-extras`, `--make-default-shell-zsh`. `firefox` comes from Mozilla's `.deb` repo (not the Ubuntu snap stub). `gh` comes from cli.github.com.
+- `--openclaw-extras` copies host `~/.config/openclaw` into the guest, requires `github_token`, installs nvm/Node 26/`openclaw@latest`, and runs `gh auth login --with-token` when `gh` was installed.
 
 See `vmfleet.ini` for a recipe skeleton. Set `[guest] user` to the Linux account *inside the guest* (not the host). The example uses `debian`; Xubuntu images often have `candr` or `ubuntu`. `{user}` and `{home}` expand from that section. If that account is missing, vmfleet reads the image passwd and uses `--guest-user`, `--sudoers-nopasswd`, or the only uid>=1000 login. Host paths like `~/.vimrc` are relative to whoever runs vmfleet. Host `~/.gitconfig` is always copied when it exists. Guest `~/.cache` is created at mode 0700 so zsh/compaudit does not complain.
 

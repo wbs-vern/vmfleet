@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.12-firefox-mozilla"
+VERSION = "0.9.13-gitconfig-cache"
 NVM_INSTALL_VERSION = "v0.41.0"
 NVM_NODE_VERSION = "26"
 DEFAULT_OPENCLAW_GITHUB_TOKEN = Path.home() / ".config/openclaw/github_token"
@@ -1779,6 +1779,25 @@ def apply_guest_customizations(
         uploads.append((host_path, guest_path, "0644", f"{guest_user}:{guest_user}"))
         actions.append(f"install config {host_path} -> {guest_path}")
 
+    host_gitconfig = Path.home() / ".gitconfig"
+    if guest_user and guest_home:
+        gitconfig_dest = f"{guest_home.rstrip('/')}/.gitconfig"
+        already_gitconfig = any(
+            str(item.get("guest_path")) == gitconfig_dest for item in provision_configs
+        ) or any(guest_path == gitconfig_dest for _host, guest_path, _mode, _owner in uploads)
+        if host_gitconfig.is_file():
+            if not already_gitconfig:
+                parent = str(Path(gitconfig_dest).parent)
+                if parent not in config_parents:
+                    config_parents.add(parent)
+                    pre_upload_commands.append(
+                        f"install -d -m 0755 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(parent)}"
+                    )
+                uploads.append((host_gitconfig, gitconfig_dest, "0644", f"{guest_user}:{guest_user}"))
+                actions.append(f"copy host ~/.gitconfig -> {gitconfig_dest}")
+        elif not already_gitconfig:
+            print("note: no host ~/.gitconfig; guest gitconfig not copied")
+
     for item in extra_configs:
         guest_path = validate_guest_path(str(item["guest_path"]))
         host_path = Path(str(item["host_path"]))
@@ -1899,6 +1918,18 @@ def apply_guest_customizations(
             f"install nvm {NVM_INSTALL_VERSION}, Node {NVM_NODE_VERSION}, and openclaw@latest for {guest_user}"
         )
         actions.append("source nvm from guest .zshrc/.zprofile/.bashrc")
+
+    if guest_user and guest_home:
+        cache_dir = f"{guest_home.rstrip('/')}/.cache"
+        post_upload_commands.append(
+            f"install -d -m 0700 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(cache_dir)}"
+        )
+        post_upload_commands.append(f"chmod go-w {shell_quote(cache_dir)}")
+        post_upload_commands.append(f"chmod 0700 {shell_quote(cache_dir)}")
+        post_upload_commands.append(
+            f"chown {shell_quote(guest_user)}:{shell_quote(guest_user)} {shell_quote(cache_dir)}"
+        )
+        actions.append(f"lock down {cache_dir} to mode 0700")
 
     if not uploads and not pre_upload_commands and not post_upload_commands and not packages:
         return []

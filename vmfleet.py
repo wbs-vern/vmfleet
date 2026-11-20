@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.11-firefox"
+VERSION = "0.9.12-firefox-mozilla"
 NVM_INSTALL_VERSION = "v0.41.0"
 NVM_NODE_VERSION = "26"
 DEFAULT_OPENCLAW_GITHUB_TOKEN = Path.home() / ".config/openclaw/github_token"
@@ -1330,6 +1330,36 @@ def resolve_openclaw_github_token_file(path: str | None) -> Path | None:
     return None
 
 
+def firefox_mozilla_apt_install_command() -> str:
+    """Install real Firefox from packages.mozilla.org, not Ubuntu's snap stub."""
+    return (
+        "sh -c "
+        + shell_quote(
+            "set -e; "
+            "install -d -m 0755 /etc/apt/keyrings; "
+            "if command -v curl >/dev/null; then "
+            "curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc; "
+            "elif command -v wget >/dev/null; then "
+            "wget -qO /etc/apt/keyrings/packages.mozilla.org.asc https://packages.mozilla.org/apt/repo-signing-key.gpg; "
+            "else "
+            "apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y curl; "
+            "curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc; "
+            "fi; "
+            "chmod 0644 /etc/apt/keyrings/packages.mozilla.org.asc; "
+            "printf '%s\\n' 'deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main' "
+            "> /etc/apt/sources.list.d/mozilla.list; "
+            "printf '%s\\n' 'Package: *' 'Pin: origin packages.mozilla.org' 'Pin-Priority: 1000' '' "
+            "'Package: firefox*' 'Pin: release o=Ubuntu' 'Pin-Priority: -1' "
+            "> /etc/apt/preferences.d/mozilla; "
+            "apt-get update; "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y firefox; "
+            "test -x /usr/bin/firefox; "
+            "if grep -q 'snap install firefox' /usr/bin/firefox; then "
+            "echo 'error: firefox is still the Ubuntu snap stub' >&2; exit 1; fi"
+        )
+    )
+
+
 def openclaw_nvm_install_command(guest_user: str) -> str:
     """Install nvm, Node 26, and openclaw as the guest user."""
     url = f"https://raw.githubusercontent.com/nvm-sh/nvm/{NVM_INSTALL_VERSION}/install.sh"
@@ -1655,6 +1685,8 @@ def apply_guest_customizations(
         if pkg.split("=", 1)[0].strip() in {"firefox", "firefox-esr"}
     }
     if firefox_packages:
+        pre_upload_commands.insert(0, firefox_mozilla_apt_install_command())
+        actions.append("install Firefox from packages.mozilla.org (not the Ubuntu snap stub)")
         desktop = "firefox-esr.desktop" if "firefox-esr" in firefox_packages and "firefox" not in firefox_packages else "firefox.desktop"
         mimeapps = (
             "[Default Applications]\n"
@@ -1880,8 +1912,12 @@ def apply_guest_customizations(
 
     # virt-customize applies operations in CLI order. Keep packages first so
     # zsh is present before changing a login shell or running oh-my-zsh.
-    if packages:
-        cmd += ["--install", ",".join(packages)]
+    apt_packages = [
+        pkg for pkg in packages
+        if pkg.split("=", 1)[0].strip() not in {"firefox", "firefox-esr"}
+    ]
+    if apt_packages:
+        cmd += ["--install", ",".join(apt_packages)]
 
     for command in pre_upload_commands:
         cmd += ["--run-command", command]

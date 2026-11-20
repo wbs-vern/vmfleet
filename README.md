@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.0** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.15** (`vmfleet.py`). Python 3, standard library only.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -43,6 +43,7 @@ On the libvirt host:
 
 - Python 3
 - `virsh`, `qemu-img`
+- `wget` to fetch missing installer ISOs (`debian-13.iso`, `ubuntu.iso`, `xubuntu.iso`, or an official `ubuntu`/`xubuntu-VERSION-*-amd64.iso`)
 - `libguestfs-tools` (`virt-customize`, guestfish) for guest-customize and clone provisioning
 
 ```bash
@@ -52,29 +53,23 @@ sudo apt install -y libguestfs-tools
 
 ## Typical flow
 
+Examples are **one line** so zsh paste works. Trailing spaces after `\` make zsh treat the next line as a new command.
+
+If you do not already have a base image, start with **New family from an installer ISO**. The bundled `lab` profile is a q35/UEFI hardware skeleton (no disk); `iso-init` installs it into `~/.config/vmfleet` when it is missing.
+
 ### 1. Register an existing image as a profile
 
 ```bash
-./vmfleet.py init lab \
-  --base-image /var/lib/libvirt/images/lab-base.qcow2 \
-  --template-xml /etc/libvirt/qemu/lab.xml \
-  --name-prefix lab \
-  --memory-mib 4096 \
-  --vcpus 2
+./vmfleet.py init lab --base-image /var/lib/libvirt/images/lab-base.qcow2 --template-xml /etc/libvirt/qemu/lab.xml --name-prefix lab --memory-mib 4096 --vcpus 2
 ```
 
 ### 2. Clone from the current base
 
 ```bash
-./vmfleet.py clone lab \
-  --name lab-scratch \
-  --note "try the new kernel" \
-  --define --start \
-  --reset-machine-id \
-  --hostname lab-scratch
+./vmfleet.py clone lab --name lab-scratch --note "try the new kernel" --define --start --reset-machine-id --hostname lab-scratch
 ```
 
-`--define` / `--start` talk to libvirt. `--sudo` is available when virsh/file ops need it.
+`--define` / `--start` talk to libvirt. If `/var/lib/libvirt/images` or `/etc/libvirt/qemu` is not writable, vmfleet turns on `sudo` itself. ISOs under `$HOME` are copied into `/var/lib/libvirt/images` so qemu can open them.
 
 ### 3. Look around
 
@@ -98,11 +93,7 @@ Promote notes work the same way (`--note`, `--note-file`, `--edit-note`).
 ### 5. Promote a good clone to a new base
 
 ```bash
-./vmfleet.py promote lab \
-  --clone lab-scratch \
-  --id 20260922-kernel \
-  --make-current \
-  --edit-note
+./vmfleet.py promote lab --clone lab-scratch --id 20260922-kernel --make-current --edit-note
 ```
 
 Then `set-current` if you need to point `current_base` at some other generation.
@@ -110,13 +101,21 @@ Then `set-current` if you need to point `current_base` at some other generation.
 ### 6. New family from an installer ISO
 
 ```bash
-./vmfleet.py iso-init sid \
-  --template-profile lab \
-  --iso /isos/debian-13.iso \
-  --define --start
+./vmfleet.py iso-init sid --define --start
 
 # install the OS in the VM, shut it down, then:
-./vmfleet.py finalize-init sid --name <installer-domain>
+./vmfleet.py finalize-init sid
+```
+
+- `--template-profile lab` uses `examples/lab.json` + `examples/lab-template.xml` if `~/.config/vmfleet/profiles/lab.json` does not exist yet.
+- `/isos` and `./isos` are treated as `~/isos` so the download never tries to write `/isos`.
+- If `~/isos/debian-13.iso` is missing, vmfleet `wget`s the current Debian 13 amd64 netinst from cdimage.debian.org into that path.
+- Ubuntu/Xubuntu aliases: `~/isos/ubuntu.iso`, `~/isos/ubuntu-server.iso`, `~/isos/xubuntu.iso` (current 26.04.x desktop/server/Xubuntu). Official names like `xubuntu-26.04.1-desktop-amd64.iso` are fetched from cdimage/releases when missing.
+
+Xubuntu example (defaults: `--template-profile lab`, `--iso ~/isos/xubuntu.iso`):
+
+```bash
+./vmfleet.py iso-init xubuntu --define --start --force
 ```
 
 `iso` (without `iso-init`) boots an installer using an *existing* profile's hardware template and does not create a new family.
@@ -133,9 +132,10 @@ Useful flags:
 - `--enable-serial-console` — `virsh console` via ttyS0
 - `--sudoers-nopasswd USER`
 - `--write-file GUEST_PATH=HOST_FILE` / `--write-text GUEST_PATH=TEXT`
-- `--provision vmfleet.ini` plus `--install-packages`, `--install-configs`, `--install-extras`, `--openclaw-extras`, `--make-default-shell-zsh`
+- `--provision vmfleet.ini` plus `--install-packages`, `--install-configs`, `--install-extras`, `--openclaw-extras`, `--make-default-shell-zsh`. `firefox` comes from Mozilla's `.deb` repo (not the Ubuntu snap stub). `gh` comes from cli.github.com.
+- `--openclaw-extras` copies host `~/.config/openclaw` into the guest, requires `github_token`, installs nvm/Node 26/`openclaw@latest`, and runs `gh auth login --with-token` when `gh` was installed.
 
-See `vmfleet.ini` for a recipe skeleton. Set `[guest] user` to the Linux account *inside the guest*. `{user}` and `{home}` expand from that section. Host paths like `~/.vimrc` are relative to whoever runs vmfleet.
+See `vmfleet.ini` for a recipe skeleton. Set `[guest] user` to the Linux account *inside the guest* (not the host). The example uses `debian`; Xubuntu images often have `candr` or `ubuntu`. `{user}` and `{home}` expand from that section. If that account is missing, vmfleet reads the image passwd and uses `--guest-user`, `--sudoers-nopasswd`, or the only uid>=1000 login. Host paths like `~/.vimrc` are relative to whoever runs vmfleet. Host `~/.gitconfig` is always copied when it exists. Guest `~/.cache` is created at mode 0700 so zsh/compaudit does not complain.
 
 `--install-extras` runs arbitrary commands from `[extras]` and copies plugins/dotfiles. Read the recipe before using it.
 

@@ -36,7 +36,33 @@ STATE_DIR = Path(os.environ.get("VMFLEET_STATE_DIR", "~/.local/state/vmfleet")).
 PROFILES_DIR = CONFIG_DIR / "profiles"
 TEMPLATES_DIR = CONFIG_DIR / "templates"
 STATE_FILE = STATE_DIR / "state.json"
-VERSION = "0.9.0-serial-console"
+BUNDLED_EXAMPLES_DIR = Path(__file__).resolve().parent / "examples"
+DEBIAN_CD_BASE = "https://cdimage.debian.org/debian-cd/current/amd64/iso-cd/"
+DEBIAN_13_ISO_NAME = "debian-13.iso"
+DEBIAN_13_NETINST_RE = re.compile(r"^debian-13\.\d+(?:\.\d+)?-amd64-netinst\.iso$")
+UBUNTU_FAMILY_ISO_RE = re.compile(
+    r"^(?P<flavor>ubuntu|xubuntu)-(?P<ver>\d+\.\d+(?:\.\d+)?)-"
+    r"(?P<kind>desktop|minimal|live-server)-(?P<arch>amd64)\.iso$"
+)
+UBUNTU_RELEASE_CANDIDATES = ("26.04.1", "26.04", "24.04.5", "24.04")
+DEFAULT_ISO_DIR = Path.home() / "isos"
+PROFILE_ISO_ALIASES = {
+    "xubuntu": "xubuntu.iso",
+    "ubuntu": "ubuntu.iso",
+    "ubuntu-server": "ubuntu-server.iso",
+    "debian": "debian-13.iso",
+    "sid": "debian-13.iso",
+}
+ISO_FETCH_HELP = (
+    "path to installer ISO; /isos and ./isos map to ~/isos; if missing, wget "
+    "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
+    "ubuntu/xubuntu-VERSION-*-amd64.iso"
+)
+VERSION = "0.9.15-gh"
+NVM_INSTALL_VERSION = "v0.41.0"
+NVM_NODE_VERSION = "26"
+DEFAULT_OPENCLAW_CONFIG_DIR = Path.home() / ".config/openclaw"
+DEFAULT_OPENCLAW_GITHUB_TOKEN = DEFAULT_OPENCLAW_CONFIG_DIR / "github_token"
 
 
 def now_iso() -> str:
@@ -127,6 +153,41 @@ def virsh_domain_info(name: str, *, sudo: bool = False) -> tuple[bool, str]:
         return False, ""
 
 
+def libvirt_network_info(name: str, *, sudo: bool = False) -> dict[str, str]:
+    full = sudo_prefix(sudo) + ["virsh", "net-info", name]
+    try:
+        out = subprocess.check_output(full, text=True, stderr=subprocess.STDOUT)
+    except Exception:
+        return {}
+    info: dict[str, str] = {}
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        key, value = line.split(":", 1)
+        info[key.strip().lower()] = value.strip()
+    return info
+
+
+def ensure_libvirt_network(name: str | None, *, sudo: bool, dry_run: bool) -> None:
+    """Start (and autostart) a libvirt network so installer VMs can boot."""
+    if not name:
+        return
+    info = libvirt_network_info(name, sudo=sudo)
+    if not info:
+        die(
+            f"libvirt network {name!r} does not exist (virsh net-info failed).\n"
+            "Create it, start it, or pass --network with an active network."
+        )
+    active = info.get("active", "").lower() in {"yes", "true"}
+    autostart = info.get("autostart", "").lower() in {"yes", "true"}
+    if not active:
+        print(f"note: starting libvirt network {name!r}")
+        run(["virsh", "net-start", name], sudo=sudo, dry_run=dry_run)
+    if not autostart:
+        print(f"note: enabling autostart for libvirt network {name!r}")
+        run(["virsh", "net-autostart", name], sudo=sudo, dry_run=dry_run)
+
+
 def abspath(path: str | Path) -> str:
     return str(Path(path).expanduser().resolve())
 
@@ -137,6 +198,207 @@ def require_existing_file(path: str | Path, label: str) -> str:
         die(f"{label} does not exist: {p}")
     if not p.is_file():
         die(f"{label} is not a regular file: {p}")
+    return str(p.resolve())
+
+
+def bundled_profile_files(profile: str) -> tuple[Path, Path] | None:
+    example_json = BUNDLED_EXAMPLES_DIR / f"{profile}.json"
+    example_xml = BUNDLED_EXAMPLES_DIR / f"{profile}-template.xml"
+    if example_json.is_file() and example_xml.is_file():
+        return example_json, example_xml
+    return None
+
+
+def install_bundled_profile(profile: str) -> dict[str, Any]:
+    """Install examples/<profile>.json plus its hardware XML into the config dir."""
+    files = bundled_profile_files(profile)
+    if not files:
+        die(f"profile not found: {profile} ({profile_file(profile)})")
+    example_json, example_xml = files
+    ensure_dirs()
+    data = load_json(example_json, {})
+    if not isinstance(data, dict) or not data:
+        die(f"bundled profile is empty or invalid: {example_json}")
+    data["profile"] = profile
+    data["created_at"] = now_iso()
+    bases = data.setdefault("bases", {})
+    current = data.get("current_base")
+    if not current or current not in bases:
+        die(f"bundled profile {profile!r} has no usable current_base")
+    stored = store_template_xml(
+        profile=profile,
+        base_id=str(current),
+        template_xml=example_xml,
+    )
+    bases[current]["template_xml"] = stored
+    bases[current]["source_template_xml"] = str(example_xml.resolve())
+    save_profile(profile, data)
+    print(f"installed bundled profile {profile!r}: {profile_file(profile)}")
+    print(f"hardware template: {stored}")
+    return data
+
+
+def load_template_profile(profile: str) -> dict[str, Any]:
+    """Load a profile used as an iso-init hardware donor.
+
+    If the profile is missing but a bundled example exists (currently `lab`),
+    install that example into ~/.config/vmfleet and use it.
+    """
+    path = profile_file(profile)
+    if path.exists():
+        return load_json(path, {})
+    if bundled_profile_files(profile):
+        print(f"profile not found: {profile} ({path})")
+        return install_bundled_profile(profile)
+    die(f"profile not found: {profile} ({path})")
+
+
+def wget_text(url: str) -> str:
+    require_tool("wget")
+    try:
+        return subprocess.check_output(["wget", "-qO-", url], text=True, timeout=60)
+    except Exception as e:
+        raise RuntimeError(f"could not fetch {url}: {e}") from e
+
+
+def sha256_iso_names(text: str, pattern: re.Pattern[str]) -> list[str]:
+    names: list[str] = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = Path(parts[-1].lstrip("*")).name
+        if pattern.match(name):
+            names.append(name)
+    return names
+
+
+def iso_version_key(name: str) -> tuple[int, int, int]:
+    m = re.search(r"(\d+)\.(\d+)(?:\.(\d+))?", name)
+    if not m:
+        return (0, 0, 0)
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+
+
+def debian_13_netinst_url() -> str:
+    """Resolve the current Debian 13 amd64 netinst ISO from cdimage.debian.org."""
+    sums_url = DEBIAN_CD_BASE + "SHA256SUMS"
+    try:
+        text = wget_text(sums_url)
+    except RuntimeError as e:
+        die(str(e))
+    names = sha256_iso_names(text, DEBIAN_13_NETINST_RE)
+    if not names:
+        die(f"no debian-13 amd64 netinst ISO listed at {sums_url}")
+    names.sort()
+    return DEBIAN_CD_BASE + names[-1]
+
+
+def ubuntu_family_iso_url(name: str) -> str | None:
+    m = UBUNTU_FAMILY_ISO_RE.match(name)
+    if not m:
+        return None
+    flavor = m.group("flavor")
+    ver = m.group("ver")
+    if flavor == "xubuntu":
+        return f"https://cdimage.ubuntu.com/xubuntu/releases/{ver}/release/{name}"
+    return f"https://releases.ubuntu.com/{ver}/{name}"
+
+
+def current_ubuntu_family_iso(flavor: str, kind: str) -> tuple[str, str]:
+    """Return (url, remote_filename) for the newest matching Ubuntu-family ISO."""
+    pattern = re.compile(
+        rf"^{re.escape(flavor)}-\d+\.\d+(?:\.\d+)?-{re.escape(kind)}-amd64\.iso$"
+    )
+    if flavor == "xubuntu":
+        bases = [
+            f"https://cdimage.ubuntu.com/xubuntu/releases/{ver}/release/"
+            for ver in UBUNTU_RELEASE_CANDIDATES
+        ]
+    else:
+        bases = [f"https://releases.ubuntu.com/{ver}/" for ver in UBUNTU_RELEASE_CANDIDATES]
+    errors: list[str] = []
+    for base in bases:
+        sums_url = base + "SHA256SUMS"
+        try:
+            text = wget_text(sums_url)
+        except RuntimeError as e:
+            errors.append(str(e))
+            continue
+        names = sha256_iso_names(text, pattern)
+        if names:
+            names.sort(key=iso_version_key)
+            filename = names[-1]
+            return base + filename, filename
+    detail = "; ".join(errors) if errors else "no matching ISO in SHA256SUMS"
+    die(f"could not resolve current {flavor} {kind} amd64 ISO: {detail}")
+
+
+def downloadable_iso(name: str) -> tuple[str, str] | None:
+    """Return (url, label) for an ISO vmfleet knows how to wget, else None."""
+    if name == DEBIAN_13_ISO_NAME:
+        return debian_13_netinst_url(), "current Debian 13 amd64 netinst"
+    aliases = {
+        "xubuntu.iso": ("xubuntu", "desktop"),
+        "xubuntu-desktop.iso": ("xubuntu", "desktop"),
+        "xubuntu-minimal.iso": ("xubuntu", "minimal"),
+        "ubuntu.iso": ("ubuntu", "desktop"),
+        "ubuntu-desktop.iso": ("ubuntu", "desktop"),
+        "ubuntu-server.iso": ("ubuntu", "live-server"),
+    }
+    if name in aliases:
+        flavor, kind = aliases[name]
+        url, remote = current_ubuntu_family_iso(flavor, kind)
+        return url, f"current {flavor} {kind} ({remote})"
+    url = ubuntu_family_iso_url(name)
+    if url:
+        return url, name
+    return None
+
+
+def resolve_iso_path(path: str | Path) -> Path:
+    """Resolve an ISO path, mapping /isos and ./isos to ~/isos."""
+    raw = Path(path).expanduser()
+    parts = raw.parts
+    if parts[:2] == ("/", "isos"):
+        mapped = DEFAULT_ISO_DIR.joinpath(*parts[2:])
+        print(f"note: using {mapped} instead of {raw}")
+        return mapped
+    if parts[:1] == ("isos",):
+        return DEFAULT_ISO_DIR.joinpath(*parts[1:])
+    if parts[:2] == (".", "isos"):
+        return DEFAULT_ISO_DIR.joinpath(*parts[2:])
+    if not raw.is_absolute():
+        return Path.cwd() / raw
+    return raw
+
+
+def ensure_iso(path: str | Path, *, dry_run: bool = False) -> str:
+    """Return an existing ISO path, or wget a known Debian/Ubuntu/Xubuntu image."""
+    p = resolve_iso_path(path)
+    if p.exists():
+        if not p.is_file():
+            die(f"ISO image is not a regular file: {p}")
+        return str(p.resolve())
+    spec = downloadable_iso(p.name)
+    if spec is None:
+        die(f"ISO image does not exist: {p}")
+    url, label = spec
+    print(f"ISO not found: {p}")
+    print(f"downloading {label} to {p}")
+    print(f"  {url}")
+    if dry_run:
+        print(f"$ mkdir -p {shell_quote(str(p.parent))}")
+        print(f"$ wget --continue -O {shell_quote(str(p) + '.part')} {shell_quote(url)}")
+        print(f"$ mv {shell_quote(str(p) + '.part')} {shell_quote(str(p))}")
+        return str(p)
+    require_tool("wget")
+    p.parent.mkdir(parents=True, exist_ok=True)
+    partial = Path(str(p) + ".part")
+    run(["wget", "--continue", "-O", str(partial), url], sudo=False, dry_run=False)
+    if not partial.is_file() or partial.stat().st_size == 0:
+        die(f"downloaded ISO is missing or empty: {partial}")
+    partial.replace(p)
     return str(p.resolve())
 
 
@@ -191,11 +453,21 @@ def sudo_prefix(use_sudo: bool) -> list[str]:
     return []
 
 
+class CommandFailed(RuntimeError):
+    pass
+
+
 def run(cmd: list[str], *, sudo: bool = False, dry_run: bool = False) -> None:
     full = sudo_prefix(sudo) + cmd
     print("$ " + " ".join(shell_quote(x) for x in full))
     if not dry_run:
-        subprocess.run(full, check=True)
+        try:
+            subprocess.run(full, check=True)
+        except subprocess.CalledProcessError as e:
+            raise CommandFailed(
+                f"command failed ({e.returncode}): "
+                + " ".join(shell_quote(x) for x in full)
+            ) from e
 
 
 def capture(cmd: list[str], *, sudo: bool = False) -> str:
@@ -206,11 +478,22 @@ def can_write_dir(path: str | Path) -> bool:
     """Return True when the current user can create files in this directory."""
     try:
         p = Path(path)
-        if not p.exists():
+        while not p.exists() and p != p.parent:
             p = p.parent
-        return os.access(p, os.W_OK | os.X_OK)
+        return bool(p.exists() and os.access(p, os.W_OK | os.X_OK))
     except Exception:
         return False
+
+
+def effective_sudo(requested: bool, *paths: str | Path) -> bool:
+    """Use sudo when asked, or when a target image/xml directory is not writable."""
+    if requested:
+        return True
+    for path in paths:
+        if path and not can_write_dir(path):
+            print(f"note: using sudo; not writable: {path}")
+            return True
+    return False
 
 
 def ensure_dir_for_output(path: Path, *, sudo: bool, dry_run: bool) -> None:
@@ -233,6 +516,46 @@ def install_file(src: Path, dest: Path, *, sudo: bool, dry_run: bool, mode: str 
         if not dry_run:
             shutil.copy2(src, dest)
             dest.chmod(int(mode, 8))
+
+
+def path_size(path: Path, *, sudo: bool) -> int | None:
+    try:
+        if path.exists():
+            return path.stat().st_size
+    except OSError:
+        pass
+    if sudo:
+        try:
+            return int(capture(["stat", "-c", "%s", str(path)], sudo=True))
+        except Exception:
+            return None
+    return None
+
+
+def stage_iso_for_qemu(iso_path: str, image_dir: Path, *, sudo: bool, dry_run: bool) -> str:
+    """Copy an ISO into a libvirt-readable dir so qemu is not blocked by /home perms."""
+    src = Path(iso_path).expanduser()
+    try:
+        src = src.resolve()
+    except OSError:
+        pass
+    if str(src).startswith("/var/lib/libvirt/"):
+        return str(src)
+    dest_dir = image_dir if str(image_dir).startswith("/var/lib/libvirt/") else Path("/var/lib/libvirt/images")
+    dest = dest_dir / src.name
+    try:
+        if dest.resolve() == src:
+            return str(src)
+    except OSError:
+        pass
+    src_size = path_size(src, sudo=False)
+    dest_size = path_size(dest, sudo=sudo)
+    if src_size is not None and dest_size == src_size:
+        print(f"note: using libvirt-readable ISO {dest}")
+        return str(dest)
+    print(f"note: copying ISO to {dest} so qemu can read it")
+    install_file(src, dest, sudo=sudo, dry_run=dry_run, mode="0644")
+    return str(dest)
 
 
 def remove_file(path: Path, *, sudo: bool, dry_run: bool) -> None:
@@ -919,6 +1242,11 @@ def resolve_provisioning_request(args: argparse.Namespace) -> dict[str, Any] | N
         die(f"--install-extras was requested, but [extras], [plugins], [extra-configs], and [extra-dirs] are all empty in {plan['path']}")
     if getattr(args, "openclaw_extras", False) and not getattr(args, "install_extras", False):
         die("--openclaw-extras is an extension of --install-extras; pass both flags")
+    if getattr(args, "openclaw_extras", False) and not plan["guest_user"]:
+        die(
+            "--openclaw-extras needs a guest user.\n"
+            "Set [guest] user = NAME in the provisioning recipe, or pass --guest-user NAME."
+        )
     if getattr(args, "make_default_shell_zsh", False) and not plan["guest_user"]:
         die(
             "--make-default-shell-zsh needs a guest user.\n"
@@ -936,6 +1264,7 @@ def resolve_provisioning_request(args: argparse.Namespace) -> dict[str, Any] | N
         "extras": selected_extras,
         "plugins": selected_plugins,
         "openclaw_extras": bool(getattr(args, "openclaw_extras", False)),
+        "openclaw_github_token_file": getattr(args, "openclaw_github_token_file", None),
         "make_default_shell_zsh": bool(getattr(args, "make_default_shell_zsh", False)),
     }
 
@@ -984,22 +1313,178 @@ OPENCLAW_COMPLETION_SNIPPET_TEMPLATE = """# OpenClaw Completion
 [ -f "{home}/.openclaw/completions/openclaw.zsh" ] && source "{home}/.openclaw/completions/openclaw.zsh"
 """
 
+OPENCLAW_NVM_SNIPPET = """# NVM (vmfleet --openclaw-extras)
+export NVM_DIR="$HOME/.nvm"
+[ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+[ -s "$NVM_DIR/bash_completion" ] && . "$NVM_DIR/bash_completion"
+"""
+
+
+def operator_home() -> Path:
+    """Home of the person who invoked vmfleet, even if the process is root via sudo."""
+    sudo_user = os.environ.get("SUDO_USER")
+    if sudo_user and os.geteuid() == 0:
+        try:
+            import pwd
+
+            return Path(pwd.getpwnam(sudo_user).pw_dir)
+        except KeyError:
+            return Path("/home") / sudo_user
+    return Path.home()
+
+
+def operator_openclaw_config_dir() -> Path:
+    return operator_home() / ".config/openclaw"
+
+
+def resolve_openclaw_github_token_file(path: str | None) -> Path | None:
+    """Return a host token file to copy, or None if the default path is absent."""
+    candidates: list[Path] = []
+    if path:
+        candidates.append(Path(path).expanduser())
+    else:
+        candidates.append(operator_home() / ".config/openclaw/github_token")
+        candidates.append(Path.home() / ".config/openclaw/github_token")
+        sudo_user = os.environ.get("SUDO_USER")
+        if sudo_user:
+            candidates.append(Path("/home") / sudo_user / ".config/openclaw/github_token")
+    seen: set[str] = set()
+    tried: list[str] = []
+    for raw in candidates:
+        tried.append(str(raw))
+        try:
+            p = raw.expanduser().resolve()
+        except OSError:
+            continue
+        key = str(p)
+        if key in seen:
+            continue
+        seen.add(key)
+        if p.is_file():
+            return p
+    if path:
+        die(
+            f"--openclaw-github-token-file does not exist: {path}\n"
+            "looked at: " + ", ".join(tried)
+        )
+    return None
+
+
+def github_cli_apt_install_command() -> str:
+    """Install gh from cli.github.com, not a distro snapshot or snap."""
+    return (
+        "sh -c "
+        + shell_quote(
+            "set -e; "
+            "install -d -m 0755 /etc/apt/keyrings; "
+            "if command -v curl >/dev/null; then "
+            "curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; "
+            "elif command -v wget >/dev/null; then "
+            "wget -qO /etc/apt/keyrings/githubcli-archive-keyring.gpg https://cli.github.com/packages/githubcli-archive-keyring.gpg; "
+            "else "
+            "apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y curl; "
+            "curl -fsSL https://cli.github.com/packages/githubcli-archive-keyring.gpg -o /etc/apt/keyrings/githubcli-archive-keyring.gpg; "
+            "fi; "
+            "chmod 0644 /etc/apt/keyrings/githubcli-archive-keyring.gpg; "
+            "arch=$(dpkg --print-architecture); "
+            "printf '%s\\n' \"deb [arch=$arch signed-by=/etc/apt/keyrings/githubcli-archive-keyring.gpg] https://cli.github.com/packages stable main\" "
+            "> /etc/apt/sources.list.d/github-cli.list; "
+            "apt-get update; "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y gh; "
+            "command -v gh >/dev/null"
+        )
+    )
+
+
+def firefox_mozilla_apt_install_command() -> str:
+    """Install real Firefox from packages.mozilla.org, not Ubuntu's snap stub."""
+    return (
+        "sh -c "
+        + shell_quote(
+            "set -e; "
+            "install -d -m 0755 /etc/apt/keyrings; "
+            "if command -v curl >/dev/null; then "
+            "curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc; "
+            "elif command -v wget >/dev/null; then "
+            "wget -qO /etc/apt/keyrings/packages.mozilla.org.asc https://packages.mozilla.org/apt/repo-signing-key.gpg; "
+            "else "
+            "apt-get update; DEBIAN_FRONTEND=noninteractive apt-get install -y curl; "
+            "curl -fsSL https://packages.mozilla.org/apt/repo-signing-key.gpg -o /etc/apt/keyrings/packages.mozilla.org.asc; "
+            "fi; "
+            "chmod 0644 /etc/apt/keyrings/packages.mozilla.org.asc; "
+            "printf '%s\\n' 'deb [signed-by=/etc/apt/keyrings/packages.mozilla.org.asc] https://packages.mozilla.org/apt mozilla main' "
+            "> /etc/apt/sources.list.d/mozilla.list; "
+            "printf '%s\\n' 'Package: *' 'Pin: origin packages.mozilla.org' 'Pin-Priority: 1000' '' "
+            "'Package: firefox*' 'Pin: release o=Ubuntu' 'Pin-Priority: -1' "
+            "> /etc/apt/preferences.d/mozilla; "
+            "apt-get update; "
+            "DEBIAN_FRONTEND=noninteractive apt-get install -y firefox; "
+            "test -x /usr/bin/firefox; "
+            "if grep -q 'snap install firefox' /usr/bin/firefox; then "
+            "echo 'error: firefox is still the Ubuntu snap stub' >&2; exit 1; fi"
+        )
+    )
+
+
+def openclaw_nvm_install_command(guest_user: str) -> str:
+    """Install nvm, Node 26, and openclaw as the guest user."""
+    url = f"https://raw.githubusercontent.com/nvm-sh/nvm/{NVM_INSTALL_VERSION}/install.sh"
+    inner = (
+        "set -e; "
+        "export NVM_DIR=\"$HOME/.nvm\"; "
+        f"curl -fsSL {url} | bash; "
+        ". \"$NVM_DIR/nvm.sh\"; "
+        f"nvm install {NVM_NODE_VERSION}; "
+        f"nvm alias default {NVM_NODE_VERSION}; "
+        "npm install -g openclaw@latest --allow-scripts=openclaw; "
+        "mkdir -p \"$HOME/.config/openclaw\"; "
+        "test -s \"$NVM_DIR/nvm.sh\"; "
+        "command -v node >/dev/null; "
+        "command -v openclaw >/dev/null"
+    )
+    return f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(inner)}"
+
+
+def openclaw_nvm_shell_rc_command(guest_user: str) -> str:
+    """Source nvm from zsh/bash rc files. nvm install.sh only patches the shell that ran it."""
+    inner = (
+        "set -e; "
+        "marker='NVM (vmfleet --openclaw-extras)'; "
+        "for rc in \"$HOME/.zshrc\" \"$HOME/.zprofile\" \"$HOME/.bashrc\"; do "
+        "touch \"$rc\"; "
+        "if ! grep -q \"$marker\" \"$rc\"; then "
+        "printf '%s\\n' '' "
+        "'# NVM (vmfleet --openclaw-extras)' "
+        "'export NVM_DIR=\"$HOME/.nvm\"' "
+        "'[ -s \"$NVM_DIR/nvm.sh\" ] && . \"$NVM_DIR/nvm.sh\"' "
+        "'[ -s \"$NVM_DIR/bash_completion\" ] && . \"$NVM_DIR/bash_completion\"' "
+        ">> \"$rc\"; "
+        "fi; "
+        "done"
+    )
+    return f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(inner)}"
+
 
 def maybe_patch_zshrc_for_openclaw(host_path: Path, *, guest_home: str, openclaw_extras: bool) -> tuple[Path, str | None]:
-    """Return original or temporary .zshrc, optionally with OpenClaw completion appended."""
+    """Return original or temporary .zshrc, optionally with OpenClaw completion and nvm appended."""
     if not openclaw_extras:
         return host_path, None
 
     content = host_path.read_text(encoding="utf-8")
-    snippet = OPENCLAW_COMPLETION_SNIPPET_TEMPLATE.format(home=guest_home).rstrip() + "\n"
-    marker = "# OpenClaw Completion"
-    if marker not in content:
-        if content and not content.endswith("\n"):
-            content += "\n"
-        content += "\n" + snippet
-        action = "append OpenClaw completion to copied .zshrc"
+    added: list[str] = []
+    for marker, snippet in (
+        ("# OpenClaw Completion", OPENCLAW_COMPLETION_SNIPPET_TEMPLATE.format(home=guest_home)),
+        ("# NVM (vmfleet --openclaw-extras)", OPENCLAW_NVM_SNIPPET),
+    ):
+        if marker not in content:
+            if content and not content.endswith("\n"):
+                content += "\n"
+            content += "\n" + snippet.rstrip() + "\n"
+            added.append(marker)
+    if added:
+        action = "append " + ", ".join(added) + " to copied .zshrc"
     else:
-        action = "OpenClaw completion already present in copied .zshrc"
+        action = "OpenClaw nvm/completion snippets already present in copied .zshrc"
 
     tmp = write_temp_upload_file(content.encode("utf-8"), prefix="vmfleet-zshrc-")
     return tmp, action
@@ -1060,6 +1545,92 @@ def make_plugin_archive(plugin: dict[str, str]) -> Path:
             pass
         raise
 
+def guest_passwd_map(image: str | Path, *, sudo: bool) -> dict[str, int]:
+    """Read username -> uid from the guest image /etc/passwd."""
+    require_tool("virt-cat")
+    full = sudo_prefix(sudo) + ["virt-cat", "-a", str(image), "/etc/passwd"]
+    try:
+        out = subprocess.check_output(full, text=True, stderr=subprocess.DEVNULL)
+    except Exception as e:
+        die(
+            f"could not read guest /etc/passwd from {image}: {e}\n"
+            "Install libguestfs-tools, or pass --guest-user NAME matching an account in the image."
+        )
+    users: dict[str, int] = {}
+    for line in out.splitlines():
+        parts = line.split(":")
+        if len(parts) < 3:
+            continue
+        try:
+            users[parts[0]] = int(parts[2])
+        except ValueError:
+            continue
+    return users
+
+
+def resolve_guest_user_for_image(
+    image: str | Path,
+    *,
+    requested: str | None,
+    sudoers: list[str],
+    sudo: bool,
+) -> str:
+    """Pick a user that actually exists in the guest image."""
+    users = guest_passwd_map(image, sudo=sudo)
+    logins = {
+        name: uid
+        for name, uid in users.items()
+        if uid >= 1000 and name not in {"nobody", "nfsnobody"}
+    }
+    if requested and requested in users:
+        return requested
+    if requested:
+        print(f"note: guest user {requested!r} does not exist in this image")
+    for name in sudoers:
+        if name in users:
+            print(f"note: using existing guest account {name!r} from --sudoers-nopasswd")
+            return name
+    if len(logins) == 1:
+        name = next(iter(logins))
+        print(f"note: using existing guest account {name!r} (only uid>=1000 user in image)")
+        return name
+    found = (
+        ", ".join(f"{n} (uid {uid})" for n, uid in sorted(logins.items(), key=lambda kv: kv[1]))
+        or "none"
+    )
+    die(
+        f"guest user {requested!r} does not exist in this image.\n"
+        f"login accounts: {found}\n"
+        "Pass --guest-user NAME for the account inside the guest "
+        "(Xubuntu/Ubuntu installer accounts are often candr or ubuntu, not debian)."
+    )
+
+
+def reload_provisioning_for_user(provisioning: dict[str, Any], user: str) -> dict[str, Any]:
+    """Re-expand recipe paths/commands for a guest user that exists in the image."""
+    path = provisioning.get("path")
+    if not path:
+        provisioning["guest_user"] = user
+        provisioning["guest_home"] = f"/home/{user}"
+        return provisioning
+    fresh = load_provisioning_recipe(path, guest_user_override=user)
+
+    def remap(selected: list[Any], fresh_items: list[Any], key: str) -> list[Any]:
+        by_key = {str(item.get(key)): item for item in fresh_items if item.get(key) is not None}
+        return [by_key.get(str(item.get(key)), item) for item in selected]
+
+    provisioning["guest_user"] = fresh["guest_user"]
+    provisioning["guest_home"] = fresh["guest_home"]
+    provisioning["configs"] = remap(list(provisioning.get("configs") or []), fresh["configs"], "host_path")
+    provisioning["extra_configs"] = remap(list(provisioning.get("extra_configs") or []), fresh["extra_configs"], "host_path")
+    provisioning["extra_dirs"] = remap(list(provisioning.get("extra_dirs") or []), fresh["extra_dirs"], "host_dir")
+    by_name = {item.get("name"): item for item in fresh["extras"]}
+    provisioning["extras"] = [by_name.get(item.get("name"), item) for item in (provisioning.get("extras") or [])]
+    by_plugin = {item.get("name"): item for item in fresh["plugins"]}
+    provisioning["plugins"] = [by_plugin.get(item.get("name"), item) for item in (provisioning.get("plugins") or [])]
+    return provisioning
+
+
 def apply_guest_customizations(
     *,
     image: str | Path,
@@ -1098,9 +1669,37 @@ def apply_guest_customizations(
     extras = list(provisioning.get("extras") or [])
     plugins = list(provisioning.get("plugins") or [])
     openclaw_extras = bool(provisioning.get("openclaw_extras", False))
+    openclaw_github_token_file = provisioning.get("openclaw_github_token_file")
     guest_user = provisioning.get("guest_user") or None
     guest_home = str(provisioning.get("guest_home") or "")
     make_default_shell_zsh = bool(provisioning.get("make_default_shell_zsh", False))
+
+    needs_guest_user = bool(
+        guest_user
+        or provision_configs
+        or extra_configs
+        or extra_dirs
+        or extras
+        or plugins
+        or make_default_shell_zsh
+        or openclaw_extras
+    )
+    if needs_guest_user and not dry_run:
+        chosen = resolve_guest_user_for_image(
+            image,
+            requested=guest_user,
+            sudoers=sudoers_nopasswd,
+            sudo=sudo,
+        )
+        if chosen != guest_user:
+            provisioning = reload_provisioning_for_user(provisioning, chosen)
+            guest_user = provisioning.get("guest_user") or chosen
+            guest_home = str(provisioning.get("guest_home") or f"/home/{chosen}")
+            provision_configs = list(provisioning.get("configs") or [])
+            extra_configs = list(provisioning.get("extra_configs") or [])
+            extra_dirs = list(provisioning.get("extra_dirs") or [])
+            extras = list(provisioning.get("extras") or [])
+            plugins = list(provisioning.get("plugins") or [])
 
     actions: list[str] = []
     uploads: list[tuple[Path, str, str, str | None]] = []
@@ -1145,6 +1744,54 @@ def apply_guest_customizations(
     if enable_serial_console:
         post_upload_commands.append("systemctl enable serial-getty@ttyS0.service")
         actions.append("enable serial login getty on ttyS0")
+
+    firefox_packages = {
+        pkg.split("=", 1)[0].strip()
+        for pkg in packages
+        if pkg.split("=", 1)[0].strip() in {"firefox", "firefox-esr"}
+    }
+    if firefox_packages:
+        pre_upload_commands.insert(0, firefox_mozilla_apt_install_command())
+        actions.append("install Firefox from packages.mozilla.org (not the Ubuntu snap stub)")
+        desktop = "firefox-esr.desktop" if "firefox-esr" in firefox_packages and "firefox" not in firefox_packages else "firefox.desktop"
+        mimeapps = (
+            "[Default Applications]\n"
+            f"text/html={desktop}\n"
+            f"x-scheme-handler/http={desktop}\n"
+            f"x-scheme-handler/https={desktop}\n"
+            f"x-scheme-handler/about={desktop}\n"
+            f"x-scheme-handler/unknown={desktop}\n"
+            f"application/xhtml+xml={desktop}\n"
+        )
+        mime_tmp = write_temp_upload_file(mimeapps.encode("utf-8"), prefix="vmfleet-mimeapps-")
+        temp_paths.append(mime_tmp)
+        uploads.append((mime_tmp, "/etc/xdg/mimeapps.list", "0644", "root:root"))
+        if guest_user and guest_home:
+            config_dir = f"{guest_home.rstrip('/')}/.config"
+            xfce_dir = f"{config_dir}/xfce4"
+            pre_upload_commands.append(
+                f"install -d -m 0755 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} "
+                f"{shell_quote(config_dir)} {shell_quote(xfce_dir)}"
+            )
+            uploads.append(
+                (mime_tmp, f"{config_dir}/mimeapps.list", "0644", f"{guest_user}:{guest_user}")
+            )
+            helpers_tmp = write_temp_upload_file(b"WebBrowser=firefox\n", prefix="vmfleet-xfce-helpers-")
+            temp_paths.append(helpers_tmp)
+            uploads.append(
+                (helpers_tmp, f"{xfce_dir}/helpers.rc", "0644", f"{guest_user}:{guest_user}")
+            )
+        post_upload_commands.append(
+            "sh -c 'if [ -x /usr/bin/firefox ]; then "
+            "update-alternatives --install /usr/bin/x-www-browser x-www-browser /usr/bin/firefox 200 || true; "
+            "update-alternatives --set x-www-browser /usr/bin/firefox || true; fi'"
+        )
+        actions.append("set Firefox as the default web browser")
+
+    gh_requested = any(pkg.split("=", 1)[0].strip() == "gh" for pkg in packages)
+    if gh_requested:
+        pre_upload_commands.insert(0, github_cli_apt_install_command())
+        actions.append("install GitHub CLI (gh) from cli.github.com")
 
     if sync_netplan_mac:
         if not mac_address:
@@ -1202,6 +1849,25 @@ def apply_guest_customizations(
             )
         uploads.append((host_path, guest_path, "0644", f"{guest_user}:{guest_user}"))
         actions.append(f"install config {host_path} -> {guest_path}")
+
+    host_gitconfig = Path.home() / ".gitconfig"
+    if guest_user and guest_home:
+        gitconfig_dest = f"{guest_home.rstrip('/')}/.gitconfig"
+        already_gitconfig = any(
+            str(item.get("guest_path")) == gitconfig_dest for item in provision_configs
+        ) or any(guest_path == gitconfig_dest for _host, guest_path, _mode, _owner in uploads)
+        if host_gitconfig.is_file():
+            if not already_gitconfig:
+                parent = str(Path(gitconfig_dest).parent)
+                if parent not in config_parents:
+                    config_parents.add(parent)
+                    pre_upload_commands.append(
+                        f"install -d -m 0755 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(parent)}"
+                    )
+                uploads.append((host_gitconfig, gitconfig_dest, "0644", f"{guest_user}:{guest_user}"))
+                actions.append(f"copy host ~/.gitconfig -> {gitconfig_dest}")
+        elif not already_gitconfig:
+            print("note: no host ~/.gitconfig; guest gitconfig not copied")
 
     for item in extra_configs:
         guest_path = validate_guest_path(str(item["guest_path"]))
@@ -1296,21 +1962,104 @@ def apply_guest_customizations(
             post_upload_commands.append(f"rm -f {shell_quote(guest_archive)}")
             actions.append(f"install Oh My Zsh plugin {plugin_name} -> {plugin_root}/{plugin_name}")
 
+    if openclaw_extras:
+        if not guest_user or not guest_home:
+            die("--openclaw-extras requires a guest user and [guest] home")
+        config_dir = f"{guest_home.rstrip('/')}/.config/openclaw"
+        pre_upload_commands.append(
+            f"install -d -m 0700 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(config_dir)}"
+        )
+        actions.append(f"create {config_dir}")
+        host_cfg = operator_openclaw_config_dir()
+        if host_cfg.is_dir():
+            archive = make_directory_contents_archive(
+                host_cfg,
+                prefix="vmfleet-openclaw-config-",
+            )
+            temp_paths.append(archive)
+            guest_archive = "/tmp/vmfleet-openclaw-config.tar.gz"
+            uploads.append((archive, guest_archive, "0644", None))
+            post_upload_commands.append(
+                f"tar -xzf {shell_quote(guest_archive)} -C {shell_quote(config_dir)}"
+            )
+            post_upload_commands.append(
+                f"chown -R {shell_quote(guest_user)}:{shell_quote(guest_user)} {shell_quote(config_dir)}"
+            )
+            post_upload_commands.append(f"chmod 0700 {shell_quote(config_dir)}")
+            post_upload_commands.append(f"rm -f {shell_quote(guest_archive)}")
+            actions.append(f"copy host {host_cfg} -> {config_dir}")
+        else:
+            print(f"note: no host OpenClaw config dir at {host_cfg}; not copied")
+        token_src = resolve_openclaw_github_token_file(
+            str(openclaw_github_token_file) if openclaw_github_token_file else None
+        )
+        token_dest = f"{config_dir}/github_token"
+        if token_src:
+            token_tmp = "/tmp/vmfleet-github-token"
+            uploads.append((token_src, token_tmp, "0600", None))
+            post_upload_commands.append(
+                f"install -m 0600 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} "
+                f"{shell_quote(token_tmp)} {shell_quote(token_dest)}"
+            )
+            post_upload_commands.append(f"rm -f {shell_quote(token_tmp)}")
+            actions.append(f"copy host GitHub token to {token_dest}")
+        elif host_cfg.is_dir() and (host_cfg / "github_token").is_file():
+            post_upload_commands.append(f"chmod 0600 {shell_quote(token_dest)} || true")
+            actions.append(f"keep github_token from copied OpenClaw config at {token_dest}")
+        else:
+            die(
+                "--openclaw-extras needs a host GitHub token.\n"
+                f"  looked for: {operator_home() / '.config/openclaw/github_token'}\n"
+                "  or pass --openclaw-github-token-file PATH"
+            )
+        post_upload_commands.append(f"test -s {shell_quote(token_dest)}")
+        if gh_requested:
+            auth = (
+                "if [ -s \"$HOME/.config/openclaw/github_token\" ]; then "
+                "gh auth login --hostname github.com --with-token < \"$HOME/.config/openclaw/github_token\" || true; "
+                "fi"
+            )
+            post_upload_commands.append(
+                f"su - {shell_quote(guest_user)} -s /bin/bash -c {shell_quote(auth)}"
+            )
+            actions.append(f"gh auth login for {guest_user} from github_token")
+        post_upload_commands.append(openclaw_nvm_install_command(guest_user))
+        post_upload_commands.append(openclaw_nvm_shell_rc_command(guest_user))
+        actions.append(
+            f"install nvm {NVM_INSTALL_VERSION}, Node {NVM_NODE_VERSION}, and openclaw@latest for {guest_user}"
+        )
+        actions.append("source nvm from guest .zshrc/.zprofile/.bashrc")
+
+    if guest_user and guest_home:
+        cache_dir = f"{guest_home.rstrip('/')}/.cache"
+        post_upload_commands.append(
+            f"install -d -m 0700 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} {shell_quote(cache_dir)}"
+        )
+        post_upload_commands.append(f"chmod go-w {shell_quote(cache_dir)}")
+        post_upload_commands.append(f"chmod 0700 {shell_quote(cache_dir)}")
+        post_upload_commands.append(
+            f"chown {shell_quote(guest_user)}:{shell_quote(guest_user)} {shell_quote(cache_dir)}"
+        )
+        actions.append(f"lock down {cache_dir} to mode 0700")
+
     if not uploads and not pre_upload_commands and not post_upload_commands and not packages:
         return []
 
     require_tool("virt-customize")
     cmd = ["virt-customize"]
-    # Package installation and extras usually need guest network access. Request
-    # it explicitly rather than depending on a distro/version default.
-    if packages or extras:
+    # Package installation, extras, and OpenClaw nvm/npm install need guest network.
+    if packages or extras or openclaw_extras:
         cmd.append("--network")
     cmd += ["-a", str(image)]
 
     # virt-customize applies operations in CLI order. Keep packages first so
     # zsh is present before changing a login shell or running oh-my-zsh.
-    if packages:
-        cmd += ["--install", ",".join(packages)]
+    apt_packages = [
+        pkg for pkg in packages
+        if pkg.split("=", 1)[0].strip() not in {"firefox", "firefox-esr", "gh"}
+    ]
+    if apt_packages:
+        cmd += ["--install", ",".join(apt_packages)]
 
     for command in pre_upload_commands:
         cmd += ["--run-command", command]
@@ -1359,6 +2108,15 @@ def next_installer_index(state: dict[str, Any], profile: str) -> int:
     n = int(pst.get("next_installer_index", 1))
     pst["next_installer_index"] = n + 1
     return n
+
+
+def last_iso_installer_name(state: dict[str, Any], profile: str) -> str | None:
+    names = [
+        str(c.get("name"))
+        for c in state.get("clones", [])
+        if c.get("profile") == profile and c.get("kind") == "iso-installer" and c.get("name")
+    ]
+    return names[-1] if names else None
 
 
 def remove_children(parent: ET.Element, tag: str) -> None:
@@ -1537,12 +2295,13 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
     if pf.exists() and not args.force:
         die(f"profile already exists: {pf} (use --force to overwrite)")
 
-    template_data = load_profile(args.template_profile)
+    template_data = load_template_profile(args.template_profile)
     state = load_state()
 
-    iso_path = require_existing_file(args.iso, "ISO image")
+    iso_arg = args.iso or str(DEFAULT_ISO_DIR / PROFILE_ISO_ALIASES.get(args.profile, f"{args.profile}.iso"))
+    iso_path = ensure_iso(iso_arg, dry_run=args.dry_run)
     template_bid, template_base = current_base(template_data, args.template_base)
-    template_xml = args.template_xml or template_base.get("template_xml")
+    template_xml = getattr(args, "template_xml", None) or template_base.get("template_xml")
     if not template_xml or not Path(template_xml).exists():
         die(
             "template XML is missing; iso-init needs a hardware template from the template profile\n"
@@ -1559,20 +2318,32 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
     image_dir = Path(abspath(args.image_dir or template_data["image_dir"]))
     xml_dir = Path(abspath(args.xml_dir or template_data["xml_dir"]))
+    args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
+    iso_path = stage_iso_for_qemu(iso_path, image_dir, sudo=args.sudo, dry_run=args.dry_run)
 
     if args.name:
         vm_name = args.name
     else:
-        iso_piece = sanitize_domain_piece(Path(iso_path).stem)
-        idx = next_installer_index(state, args.profile)
-        prefix = sanitize_domain_piece(args.profile, max_len=24)
-        vm_name = f"{prefix}-{iso_piece}-{idx:02d}"
+        leftover = last_iso_installer_name(state, args.profile) if args.force else None
+        if leftover:
+            vm_name = leftover
+            print(f"note: --force reusing installer VM {vm_name}")
+        else:
+            iso_piece = sanitize_domain_piece(Path(iso_path).stem)
+            idx = next_installer_index(state, args.profile)
+            prefix = sanitize_domain_piece(args.profile, max_len=24)
+            if iso_piece == prefix:
+                vm_name = f"{prefix}-{idx:02d}"
+            else:
+                vm_name = f"{prefix}-{iso_piece}-{idx:02d}"
 
     disk_image = Path(args.disk_image).expanduser().resolve() if args.disk_image else image_dir / f"{vm_name}.qcow2"
     xml_path = xml_dir / f"{vm_name}.xml"
 
+    if shutil.which("virsh"):
+        ensure_domain_absent(vm_name, sudo=args.sudo, dry_run=args.dry_run, force=args.force)
     if disk_image.exists() and not args.force:
         die(f"disk image already exists: {disk_image} (use --force to overwrite)")
     if xml_path.exists() and not args.force:
@@ -1625,6 +2396,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
     created_disk = False
     installed_xml = False
+    defined_ok = False
     try:
         run(["qemu-img", "create", "-f", "qcow2", str(disk_image), args.disk_size], sudo=args.sudo, dry_run=args.dry_run)
         created_disk = True
@@ -1655,6 +2427,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
 
         if args.define:
             run(["virsh", "define", str(xml_path)], sudo=args.sudo, dry_run=args.dry_run)
+            defined_ok = True
             if not args.dry_run:
                 rec["defined"] = True
                 rec["updated_at"] = now_iso()
@@ -1665,6 +2438,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
         if args.start:
             if not args.define:
                 print("note: --start usually expects --define first")
+            ensure_libvirt_network(profile_data.get("network"), sudo=args.sudo, dry_run=args.dry_run)
             run(["virsh", "start", vm_name], sudo=args.sudo, dry_run=args.dry_run)
             if not args.dry_run:
                 rec["started"] = True
@@ -1672,8 +2446,10 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
                 rec["status"] = "started"
                 upsert_clone_record(state, rec)
                 save_state(state)
-    except Exception:
-        if not args.keep:
+    except Exception as e:
+        if defined_ok:
+            print("later step failed after virsh define; leaving installer disk/domain in place")
+        elif not args.keep:
             print("iso-init failed; removing partial files and bootstrap profile because --keep was not used")
             if installed_xml:
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
@@ -1684,7 +2460,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
                     profile_file(args.profile).unlink()
                 except FileNotFoundError:
                     pass
-        raise
+        die(str(e))
 
     suggested_base_id = args.base_id or Path(disk_image).stem
     print()
@@ -1810,7 +2586,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
     data = load_profile(args.profile)
     state = load_state()
 
-    iso_path = require_existing_file(args.iso, "ISO image")
+    iso_path = ensure_iso(args.iso, dry_run=args.dry_run)
     bid, base = current_base(data, args.base)
     template_xml = args.template_xml or base.get("template_xml")
     if not template_xml or not Path(template_xml).exists():
@@ -1829,8 +2605,10 @@ def cmd_iso(args: argparse.Namespace) -> None:
 
     image_dir = Path(args.image_dir or data["image_dir"])
     xml_dir = Path(args.xml_dir or data["xml_dir"])
+    args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
+    iso_path = stage_iso_for_qemu(iso_path, image_dir, sudo=args.sudo, dry_run=args.dry_run)
 
     if args.name:
         vm_name = args.name
@@ -1845,6 +2623,8 @@ def cmd_iso(args: argparse.Namespace) -> None:
     disk_image = Path(args.disk_image).expanduser().resolve() if args.disk_image else image_dir / f"{vm_name}.qcow2"
     xml_path = xml_dir / f"{vm_name}.xml"
 
+    if shutil.which("virsh"):
+        ensure_domain_absent(vm_name, sudo=args.sudo, dry_run=args.dry_run, force=args.force)
     if disk_image.exists() and not args.force:
         die(f"disk image already exists: {disk_image} (use --force to overwrite)")
     if xml_path.exists() and not args.force:
@@ -1870,6 +2650,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
 
     created_disk = False
     installed_xml = False
+    defined_ok = False
     try:
         run(
             ["qemu-img", "create", "-f", "qcow2", str(disk_image), args.disk_size],
@@ -1903,6 +2684,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
 
         if args.define:
             run(["virsh", "define", str(xml_path)], sudo=args.sudo, dry_run=args.dry_run)
+            defined_ok = True
             if not args.dry_run:
                 rec["defined"] = True
                 rec["updated_at"] = now_iso()
@@ -1913,6 +2695,11 @@ def cmd_iso(args: argparse.Namespace) -> None:
         if args.start:
             if not args.define:
                 print("note: --start usually expects --define first")
+            ensure_libvirt_network(
+                args.network if args.network is not None else data.get("network"),
+                sudo=args.sudo,
+                dry_run=args.dry_run,
+            )
             run(["virsh", "start", vm_name], sudo=args.sudo, dry_run=args.dry_run)
             if not args.dry_run:
                 rec["started"] = True
@@ -1920,14 +2707,16 @@ def cmd_iso(args: argparse.Namespace) -> None:
                 rec["status"] = "started"
                 upsert_clone_record(state, rec)
                 save_state(state)
-    except Exception:
-        if not args.keep:
+    except Exception as e:
+        if defined_ok:
+            print("later step failed after virsh define; leaving installer disk/domain in place")
+        elif not args.keep:
             print("ISO VM setup failed; removing partial files because --keep was not used")
             if installed_xml:
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
             if created_disk:
                 remove_file(disk_image, sudo=args.sudo, dry_run=args.dry_run)
-        raise
+        die(str(e))
 
     print()
     print(f"installer VM: {vm_name}")
@@ -2217,6 +3006,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
 
     image_dir = Path(data["image_dir"])
     xml_dir = Path(data["xml_dir"])
+    args.sudo = effective_sudo(bool(args.sudo), image_dir, xml_dir)
     ensure_dir_for_output(image_dir, sudo=args.sudo, dry_run=args.dry_run)
     ensure_dir_for_output(xml_dir, sudo=args.sudo, dry_run=args.dry_run)
 
@@ -2310,7 +3100,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
         )
         if args.enable_serial_console:
             customization_actions.append("enable libvirt serial console device ttyS0")
-    except Exception:
+    except Exception as e:
         # Avoid leaving a half-created clone image/XML when later setup fails.
         # The XML is only a staged definition at this point: virsh define has
         # not run yet, so deleting it cannot undefine a working guest.
@@ -2321,7 +3111,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
             if xml_path.exists() or args.dry_run:
                 print("clone setup failed; removing partial XML because --keep was not used")
                 remove_file(xml_path, sudo=args.sudo, dry_run=args.dry_run)
-        raise
+        die(str(e))
 
     print(f"wrote XML: {xml_path}")
 
@@ -2358,6 +3148,11 @@ def cmd_clone(args: argparse.Namespace) -> None:
     if args.start:
         if not args.define:
             print("note: --start usually expects --define first")
+        ensure_libvirt_network(
+            args.network if args.network is not None else data.get("network"),
+            sudo=args.sudo,
+            dry_run=args.dry_run,
+        )
         run(["virsh", "start", vm_name], sudo=args.sudo, dry_run=args.dry_run)
         if not args.dry_run:
             rec["started"] = True
@@ -2570,17 +3365,33 @@ def undefine_domain(vm_name: str, *, sudo: bool, dry_run: bool) -> None:
         ["virsh", "undefine", vm_name, "--nvram"],
         ["virsh", "undefine", vm_name],
     ]
-    last_error: subprocess.CalledProcessError | None = None
+    last_error: Exception | None = None
     for i, cmd in enumerate(attempts):
         try:
             run(cmd, sudo=sudo, dry_run=dry_run)
             return
-        except subprocess.CalledProcessError as e:
+        except (subprocess.CalledProcessError, CommandFailed) as e:
             last_error = e
             if i < len(attempts) - 1:
                 print("note: virsh undefine attempt failed; trying a simpler form", file=sys.stderr)
     if last_error is not None:
         raise last_error
+
+
+def ensure_domain_absent(vm_name: str, *, sudo: bool, dry_run: bool, force: bool) -> None:
+    """Refuse or replace a libvirt domain that would collide with iso-init/iso."""
+    defined, state = virsh_domain_info(vm_name, sudo=sudo)
+    if not defined:
+        return
+    if not force:
+        die(
+            f"libvirt domain already exists: {vm_name} (state: {state or 'unknown'})\n"
+            "Use --force to destroy/undefine it and recreate, or pass --name for a new domain."
+        )
+    print(f"note: --force replacing existing domain {vm_name} ({state or 'unknown'})")
+    if state.lower() in {"running", "paused", "in shutdown", "pmsuspended", "blocked"}:
+        run(["virsh", "destroy", vm_name], sudo=sudo, dry_run=dry_run)
+    undefine_domain(vm_name, sudo=sudo, dry_run=dry_run)
 
 
 EFI_FALLBACK_PATH = "/boot/efi/EFI/BOOT/BOOTX64.EFI"
@@ -3459,6 +4270,9 @@ def cmd_doctor(args: argparse.Namespace) -> None:
         template = base.get("template_xml")
         print(f"base: {bid}")
         for label, path in (("image", image), ("template", template)):
+            if label == "image" and not path and base.get("kind") == "hardware-template":
+                print(f"  {label:<8} {'n/a':<8} hardware-template (no disk)")
+                continue
             exists = bool(path and Path(path).exists())
             print(f"  {label:<8} {'OK' if exists else 'MISSING':<8} {path}")
             ok = ok and exists
@@ -3624,13 +4438,14 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--install-packages", action="store_true", help="install [packages] items from --provision before first boot")
     s.add_argument("--install-configs", action="store_true", help="install [configs] host-to-guest files from --provision")
     s.add_argument("--install-extras", action="store_true", help="run [extras], copy [plugins], [extra-configs], and [extra-dirs] from --provision; review the recipe first")
-    s.add_argument("--openclaw-extras", action="store_true", help="when copying .zshrc from [extra-configs], append OpenClaw completion sourcing before upload")
+    s.add_argument("--openclaw-extras", action="store_true", help="OpenClaw guest setup: zsh completion, nvm+Node 26, npm openclaw@latest, ~/.config/openclaw, and copy host GitHub token if present")
+    s.add_argument("--openclaw-github-token-file", metavar="PATH", help="host token file copied to guest ~/.config/openclaw/github_token; default ~/.config/openclaw/github_token")
     s.add_argument("--make-default-shell-zsh", action="store_true", help="set the provisioning guest user's default shell to zsh")
     s.set_defaults(func=cmd_clone)
 
     s = sub.add_parser("iso", aliases=[".iso"], help="create a fresh VM that boots an installer ISO")
     s.add_argument("profile", help="profile to reuse for image/xml dirs, memory/vcpus, network, and hardware template")
-    s.add_argument("--iso", required=True, help="path to installer ISO")
+    s.add_argument("--iso", required=True, help=ISO_FETCH_HELP)
     s.add_argument("--base", help="base id whose stored template XML should be reused; default is current_base")
     s.add_argument("--template-xml", help="override the profile template XML for this installer VM")
     s.add_argument("--name", help="explicit VM/domain name; default is based on the ISO filename")
@@ -3651,9 +4466,9 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("iso-init", help="create a new bootstrap profile and launch an installer ISO for it")
     s.add_argument("profile", help="new profile name to create")
-    s.add_argument("--template-profile", required=True, help="existing profile to borrow hardware defaults/template from")
+    s.add_argument("--template-profile", default="lab", help="profile to borrow hardware defaults/template from; default lab; missing bundled examples are installed automatically")
     s.add_argument("--template-base", help="base id in the template profile; default is that profile's current_base")
-    s.add_argument("--iso", required=True, help="path to installer ISO")
+    s.add_argument("--iso", help=ISO_FETCH_HELP + "; default ~/isos/<profile>.iso")
     s.add_argument("--template-xml", help="override the template profile's stored template XML")
     s.add_argument("--base-id", help="suggested base id to use later with finalize-init; default is the installer disk stem")
     s.add_argument("--name-prefix", help="name prefix for the new profile; default is the new profile name")
@@ -3710,7 +4525,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--install-packages", action="store_true", help="install [packages] items from --provision before first boot")
     s.add_argument("--install-configs", action="store_true", help="install [configs] host-to-guest files from --provision")
     s.add_argument("--install-extras", action="store_true", help="run [extras], copy [plugins], [extra-configs], and [extra-dirs] from --provision; review the recipe first")
-    s.add_argument("--openclaw-extras", action="store_true", help="when copying .zshrc from [extra-configs], append OpenClaw completion sourcing before upload")
+    s.add_argument("--openclaw-extras", action="store_true", help="OpenClaw guest setup: zsh completion, nvm+Node 26, npm openclaw@latest, ~/.config/openclaw, and copy host GitHub token if present")
+    s.add_argument("--openclaw-github-token-file", metavar="PATH", help="host token file copied to guest ~/.config/openclaw/github_token; default ~/.config/openclaw/github_token")
     s.add_argument("--make-default-shell-zsh", action="store_true", help="set the provisioning guest user's default shell to zsh")
     s.add_argument("--sudo", action="store_true", help="use sudo for virt-customize and virsh inspection")
     s.add_argument("--dry-run", action="store_true")

@@ -1,0 +1,5 @@
+isos/
+*.iso
+*.iso.part
+__pycache__/
+*.pyc

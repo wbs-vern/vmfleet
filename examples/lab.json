@@ -1,0 +1,20 @@
+{
+  "profile": "lab",
+  "name_prefix": "lab",
+  "image_dir": "/var/lib/libvirt/images",
+  "xml_dir": "/etc/libvirt/qemu",
+  "memory_mib": 4096,
+  "vcpus": 2,
+  "network": "default",
+  "base_readonly": false,
+  "current_base": "hardware",
+  "bases": {
+    "hardware": {
+      "id": "hardware",
+      "kind": "hardware-template",
+      "image": "",
+      "note": "Bundled q35/UEFI hardware skeleton for iso-init. Not a disk generation.",
+      "template_xml": "lab-template.xml"
+    }
+  }
+}

@@ -58,7 +58,7 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.10-nvm-zshrc"
+VERSION = "0.9.11-firefox"
 NVM_INSTALL_VERSION = "v0.41.0"
 NVM_NODE_VERSION = "26"
 DEFAULT_OPENCLAW_GITHUB_TOKEN = Path.home() / ".config/openclaw/github_token"
@@ -1648,6 +1648,47 @@ def apply_guest_customizations(
     if enable_serial_console:
         post_upload_commands.append("systemctl enable serial-getty@ttyS0.service")
         actions.append("enable serial login getty on ttyS0")
+
+    firefox_packages = {
+        pkg.split("=", 1)[0].strip()
+        for pkg in packages
+        if pkg.split("=", 1)[0].strip() in {"firefox", "firefox-esr"}
+    }
+    if firefox_packages:
+        desktop = "firefox-esr.desktop" if "firefox-esr" in firefox_packages and "firefox" not in firefox_packages else "firefox.desktop"
+        mimeapps = (
+            "[Default Applications]\n"
+            f"text/html={desktop}\n"
+            f"x-scheme-handler/http={desktop}\n"
+            f"x-scheme-handler/https={desktop}\n"
+            f"x-scheme-handler/about={desktop}\n"
+            f"x-scheme-handler/unknown={desktop}\n"
+            f"application/xhtml+xml={desktop}\n"
+        )
+        mime_tmp = write_temp_upload_file(mimeapps.encode("utf-8"), prefix="vmfleet-mimeapps-")
+        temp_paths.append(mime_tmp)
+        uploads.append((mime_tmp, "/etc/xdg/mimeapps.list", "0644", "root:root"))
+        if guest_user and guest_home:
+            config_dir = f"{guest_home.rstrip('/')}/.config"
+            xfce_dir = f"{config_dir}/xfce4"
+            pre_upload_commands.append(
+                f"install -d -m 0755 -o {shell_quote(guest_user)} -g {shell_quote(guest_user)} "
+                f"{shell_quote(config_dir)} {shell_quote(xfce_dir)}"
+            )
+            uploads.append(
+                (mime_tmp, f"{config_dir}/mimeapps.list", "0644", f"{guest_user}:{guest_user}")
+            )
+            helpers_tmp = write_temp_upload_file(b"WebBrowser=firefox\n", prefix="vmfleet-xfce-helpers-")
+            temp_paths.append(helpers_tmp)
+            uploads.append(
+                (helpers_tmp, f"{xfce_dir}/helpers.rc", "0644", f"{guest_user}:{guest_user}")
+            )
+        post_upload_commands.append(
+            "sh -c 'if [ -x /usr/bin/firefox ]; then "
+            "update-alternatives --install /usr/bin/x-www-browser x-www-browser /usr/bin/firefox 200 || true; "
+            "update-alternatives --set x-www-browser /usr/bin/firefox || true; fi'"
+        )
+        actions.append("set Firefox as the default web browser")
 
     if sync_netplan_mac:
         if not mac_address:

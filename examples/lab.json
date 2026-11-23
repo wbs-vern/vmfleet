@@ -3,7 +3,7 @@
   "name_prefix": "lab",
   "image_dir": "/var/lib/libvirt/images",
   "xml_dir": "/etc/libvirt/qemu",
-  "memory_mib": 4096,
+  "memory_mib": 16384,
   "vcpus": 2,
   "network": "default",
   "base_readonly": false,

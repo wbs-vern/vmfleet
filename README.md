@@ -4,7 +4,7 @@ A small CLI for a **local libvirt/qcow2 VM fleet**.
 
 Keep a family of machines as **bases**, **clones**, **names**, and **notes**. New VMs are copy-on-write disks from a base. A clone that turns out well can be **promoted** into the next base generation. Add flags and workflows as you use it.
 
-Current program: **0.9.15** (`vmfleet.py`). Python 3, standard library only.
+Current program: **0.9.16** (`vmfleet.py`). Python 3, standard library only. New VMs default to **16384 MiB (16 GiB)** of memory. Pass `--memory-mib` to override. A profile that already records more than 16 GiB keeps that size. Existing VMs are not resized.
 
 This is not a cloud orchestrator, not a multi-host cluster manager, and not a replacement for virt-manager.
 
@@ -60,7 +60,7 @@ If you do not already have a base image, start with **New family from an install
 ### 1. Register an existing image as a profile
 
 ```bash
-./vmfleet.py init lab --base-image /var/lib/libvirt/images/lab-base.qcow2 --template-xml /etc/libvirt/qemu/lab.xml --name-prefix lab --memory-mib 4096 --vcpus 2
+./vmfleet.py init lab --base-image /var/lib/libvirt/images/lab-base.qcow2 --template-xml /etc/libvirt/qemu/lab.xml --name-prefix lab --memory-mib 16384 --vcpus 2
 ```
 
 ### 2. Clone from the current base

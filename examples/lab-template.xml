@@ -1,7 +1,7 @@
 <domain type="kvm">
   <name>lab-template</name>
-  <memory unit="MiB">4096</memory>
-  <currentMemory unit="MiB">4096</currentMemory>
+  <memory unit="MiB">16384</memory>
+  <currentMemory unit="MiB">16384</currentMemory>
   <vcpu placement="static">2</vcpu>
   <os firmware="efi">
     <type arch="x86_64" machine="q35">hvm</type>

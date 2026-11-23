@@ -58,7 +58,9 @@ ISO_FETCH_HELP = (
     "debian-13.iso, ubuntu.iso, xubuntu.iso, ubuntu-server.iso, or an official "
     "ubuntu/xubuntu-VERSION-*-amd64.iso"
 )
-VERSION = "0.9.15-gh"
+VERSION = "0.9.16"
+# 16 GiB. New guests used to inherit 4096 MiB from the lab profile; that is too small.
+DEFAULT_MEMORY_MIB = 16 * 1024
 NVM_INSTALL_VERSION = "v0.41.0"
 NVM_NODE_VERSION = "26"
 DEFAULT_OPENCLAW_CONFIG_DIR = Path.home() / ".config/openclaw"
@@ -67,6 +69,28 @@ DEFAULT_OPENCLAW_GITHUB_TOKEN = DEFAULT_OPENCLAW_CONFIG_DIR / "github_token"
 
 def now_iso() -> str:
     return datetime.now(timezone.utc).astimezone().isoformat(timespec="seconds")
+
+
+def resolve_new_vm_memory_mib(explicit: int | None, profile_memory: int | None) -> int:
+    """Memory for a VM created now, in MiB.
+
+    ``--memory-mib`` wins, including sizes under 16 GiB. Otherwise new VMs
+    are 16 GiB. A profile that already records more than that keeps the
+    larger size. The old 4 GiB profile value does not.
+    """
+    if explicit is not None:
+        if explicit <= 0:
+            die("--memory-mib must be a positive number of MiB")
+        return int(explicit)
+    if profile_memory is not None and int(profile_memory) > DEFAULT_MEMORY_MIB:
+        return int(profile_memory)
+    if profile_memory is not None and int(profile_memory) != DEFAULT_MEMORY_MIB:
+        print(
+            f"note: new VM memory is {DEFAULT_MEMORY_MIB} MiB (16 GiB default); "
+            f"profile memory_mib {int(profile_memory)} is lower. "
+            "Pass --memory-mib to override."
+        )
+    return DEFAULT_MEMORY_MIB
 
 
 def die(msg: str, code: int = 1) -> None:
@@ -2355,7 +2379,7 @@ def cmd_iso_init(args: argparse.Namespace) -> None:
         "name_prefix": args.name_prefix or args.profile,
         "image_dir": str(image_dir),
         "xml_dir": str(xml_dir),
-        "memory_mib": int(args.memory_mib or template_data["memory_mib"]),
+        "memory_mib": resolve_new_vm_memory_mib(args.memory_mib, template_data.get("memory_mib")),
         "vcpus": int(args.vcpus or template_data["vcpus"]),
         "network": args.network if args.network is not None else template_data.get("network"),
         "base_readonly": not args.no_readonly_base,
@@ -2641,7 +2665,7 @@ def cmd_iso(args: argparse.Namespace) -> None:
             vm_name=vm_name,
             disk_image=str(disk_image),
             iso_image=iso_path,
-            memory_mib=int(args.memory_mib or data["memory_mib"]),
+            memory_mib=resolve_new_vm_memory_mib(args.memory_mib, data.get("memory_mib")),
             vcpus=int(args.vcpus or data["vcpus"]),
             network=args.network if args.network is not None else data.get("network"),
         )
@@ -2758,7 +2782,7 @@ def cmd_init(args: argparse.Namespace) -> None:
         "name_prefix": args.name_prefix,
         "image_dir": abspath(args.image_dir),
         "xml_dir": abspath(args.xml_dir),
-        "memory_mib": args.memory_mib,
+        "memory_mib": resolve_new_vm_memory_mib(args.memory_mib, None),
         "vcpus": args.vcpus,
         "network": args.network,
         "base_readonly": read_only,
@@ -3049,7 +3073,7 @@ def cmd_clone(args: argparse.Namespace) -> None:
             out_xml=str(staged_xml),
             vm_name=vm_name,
             disk_image=str(image_path),
-            memory_mib=int(args.memory_mib or data["memory_mib"]),
+            memory_mib=resolve_new_vm_memory_mib(args.memory_mib, data.get("memory_mib")),
             vcpus=int(args.vcpus or data["vcpus"]),
             network=args.network if args.network is not None else data.get("network"),
             mac_address=clone_mac,
@@ -4351,7 +4375,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--name-prefix", required=True)
     s.add_argument("--image-dir", default="/var/lib/libvirt/images")
     s.add_argument("--xml-dir", default="/etc/libvirt/qemu")
-    s.add_argument("--memory-mib", type=int, required=True)
+    s.add_argument("--memory-mib", type=int, help=f"profile memory in MiB; default {DEFAULT_MEMORY_MIB} (16 GiB)")
     s.add_argument("--vcpus", type=int, required=True)
     s.add_argument("--network", default="default")
     s.add_argument("--note")
@@ -4409,7 +4433,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("profile")
     s.add_argument("--base", help="base id; default is profile current_base")
     s.add_argument("--name", help="explicit VM/domain name")
-    s.add_argument("--memory-mib", type=int)
+    s.add_argument("--memory-mib", type=int, help=f"override memory; default {DEFAULT_MEMORY_MIB} MiB (16 GiB), or the profile value if that is larger")
     s.add_argument("--vcpus", type=int)
     s.add_argument("--network", help="override network name")
     s.add_argument("--define", action="store_true")
@@ -4453,7 +4477,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--disk-image", help="explicit output qcow2 path; default is image_dir/NAME.qcow2")
     s.add_argument("--image-dir", help="override profile image_dir")
     s.add_argument("--xml-dir", help="override profile xml_dir")
-    s.add_argument("--memory-mib", type=int)
+    s.add_argument("--memory-mib", type=int, help=f"override memory; default {DEFAULT_MEMORY_MIB} MiB (16 GiB), or the profile value if that is larger")
     s.add_argument("--vcpus", type=int)
     s.add_argument("--network", help="override network name")
     s.add_argument("--define", action="store_true")
@@ -4477,7 +4501,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--disk-image", help="explicit output qcow2 path; default is image_dir/NAME.qcow2")
     s.add_argument("--image-dir", help="override target profile image_dir; default inherits from template profile")
     s.add_argument("--xml-dir", help="override target profile xml_dir; default inherits from template profile")
-    s.add_argument("--memory-mib", type=int, help="override target profile memory; default inherits from template profile")
+    s.add_argument("--memory-mib", type=int, help=f"override target profile memory; default {DEFAULT_MEMORY_MIB} MiB (16 GiB), or the template profile value if that is larger")
     s.add_argument("--vcpus", type=int, help="override target profile vcpus; default inherits from template profile")
     s.add_argument("--network", help="override target profile network; default inherits from template profile")
     s.add_argument("--define", action="store_true")
